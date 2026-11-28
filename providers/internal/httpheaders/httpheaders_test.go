@@ -1,6 +1,7 @@
 package httpheaders
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -120,6 +121,31 @@ func TestResolveHeaders_DuplicateCaseInsensitiveKeys(t *testing.T) {
 		hasCanonical := got["User-Agent"]
 		assert.False(t, hasLower, "non-canonical key should be removed")
 		assert.NotEmpty(t, hasCanonical, "canonical User-Agent key must exist")
+	})
+}
+
+func TestHeaders_CaseCollisions(t *testing.T) {
+	t.Parallel()
+
+	in := map[string]string{"User-Agent": "first", "user-agent": "last", "X-Token": "a", "x-token": "z"}
+	want := map[string]string{"User-Agent": "last", "X-Token": "z"}
+	t.Run("provider", func(t *testing.T) {
+		for range 100 {
+			require.Equal(t, want, ResolveHeaders(in, "", "default"))
+		}
+	})
+	t.Run("call", func(t *testing.T) {
+		for range 100 {
+			got, ok := CallHeaders(in)
+			require.True(t, ok)
+			require.Equal(t, want, got)
+		}
+	})
+	t.Run("response", func(t *testing.T) {
+		in := http.Header{"X-TOKEN": {"a"}, "x-token": {"y", "z"}}
+		for range 100 {
+			require.Equal(t, map[string]string{"X-Token": "z", "x-token": "z"}, ResponseHeaders(in))
+		}
 	})
 }
 

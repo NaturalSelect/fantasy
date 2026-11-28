@@ -407,7 +407,7 @@ func TestEmbeddingModel_Gemini(t *testing.T) {
 		require.False(t, providerErr.IsRetryable())
 	})
 
-	t.Run("should send a task type to a model that rejects it and leave the verdict to the service", func(t *testing.T) {
+	t.Run("forwards task type and title to gemini-embedding-2", func(t *testing.T) {
 		t.Parallel()
 
 		errorBody := embeddingProviderErrorBody(http.StatusBadRequest, "task_type is not supported by gemini-embedding-2", "INVALID_ARGUMENT")
@@ -415,10 +415,12 @@ func TestEmbeddingModel_Gemini(t *testing.T) {
 
 		_, err := model.Embed(t.Context(), fantasy.EmbeddingCall{
 			Inputs:          fantasy.TextEmbeddingInputs("a"),
-			ProviderOptions: NewEmbeddingProviderOptions(&EmbeddingProviderOptions{TaskType: new(TaskTypeSemanticSimilarity)}),
+			ProviderOptions: NewEmbeddingProviderOptions(&EmbeddingProviderOptions{TaskType: new(TaskTypeSemanticSimilarity), Title: new("Notes")}),
 		})
 
-		require.Equal(t, "SEMANTIC_SIMILARITY", geminiRequests(t, recorder.only(t))[0]["taskType"])
+		request := geminiRequests(t, recorder.only(t))[0]
+		require.Equal(t, "SEMANTIC_SIMILARITY", request["taskType"])
+		require.Equal(t, "Notes", request["title"])
 		var providerErr *fantasy.ProviderError
 		require.ErrorAs(t, err, &providerErr)
 		require.Equal(t, http.StatusBadRequest, providerErr.StatusCode)
@@ -733,6 +735,18 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 		require.Equal(t, fantasy.Usage{}, response.Usage)
 	})
 
+	t.Run("truncation without a token count", func(t *testing.T) {
+		t.Parallel()
+		body := vertexPredictResponse([]int{5}, []float32{1}, []float32{2})
+		body["predictions"].([]map[string]any)[1]["embeddings"].(map[string]any)["statistics"] = map[string]any{"truncated": true}
+		model, _ := newVertexEmbeddingModel(t, http.StatusOK, body, "text-embedding-005")
+		response, err := model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs("a", "b")})
+		require.NoError(t, err)
+		require.Equal(t, fantasy.Usage{}, response.Usage)
+		require.Len(t, response.Warnings, 1)
+		require.Contains(t, response.Warnings[0].Message, "input 1 was truncated")
+	})
+
 	t.Run("should leave usage empty when the predict response has no statistics", func(t *testing.T) {
 		t.Parallel()
 
@@ -848,25 +862,19 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 		require.Equal(t, fantasy.Usage{}, response.Usage)
 	})
 
-	t.Run("should surface the SDK error when a maas model gets several inputs", func(t *testing.T) {
+	t.Run("invalid MaaS batch", func(t *testing.T) {
 		t.Parallel()
 
 		model, recorder := newVertexEmbeddingModel(t, http.StatusOK, map[string]any{}, "text-embedding-maas")
 
 		response, err := model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs("first", "second")})
 
-		// NOTE: The SDK refuses this before it sends anything, with a plain error
-		// that is neither a fantasy.Error nor a fantasy.ProviderError.
-		require.Error(t, err)
+		requireInvalidEmbeddingArgument(t, err)
 		require.Nil(t, response)
 		require.Empty(t, recorder.requests())
-		var fantasyErr *fantasy.Error
-		require.NotErrorAs(t, err, &fantasyErr)
-		var providerErr *fantasy.ProviderError
-		require.NotErrorAs(t, err, &providerErr)
 	})
 
-	t.Run("should surface the SDK error when a predict model gets a file first", func(t *testing.T) {
+	t.Run("invalid first predict part", func(t *testing.T) {
 		t.Parallel()
 
 		model, recorder := newVertexEmbeddingModel(t, http.StatusOK, vertexPredictResponse(nil, []float32{1}), "text-embedding-005")
@@ -875,9 +883,7 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 			{Parts: []fantasy.MessagePart{embeddingFile("image/png", "cat")}},
 		}})
 
-		// NOTE: The SDK builds :predict requests from the text of the first part,
-		// so files never reach the service on this route.
-		require.Error(t, err)
+		requireInvalidEmbeddingArgument(t, err)
 		require.Empty(t, recorder.requests())
 	})
 
@@ -967,6 +973,15 @@ func TestEmbeddingModel_TruncatedInputs(t *testing.T) {
 
 func TestEmbeddingProviderOptions_JSON(t *testing.T) {
 	t.Parallel()
+
+	t.Run("direct round trip", func(t *testing.T) {
+		options := EmbeddingProviderOptions{TaskType: new(TaskTypeRetrievalDocument), Title: new("Notes"), DocumentOCR: new(true), AudioTrackExtraction: new(false)}
+		data, err := json.Marshal(options)
+		require.NoError(t, err)
+		var decoded EmbeddingProviderOptions
+		require.NoError(t, json.Unmarshal(data, &decoded))
+		require.Equal(t, options, decoded)
+	})
 
 	t.Run("should round trip through the registry", func(t *testing.T) {
 		t.Parallel()

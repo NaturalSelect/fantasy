@@ -160,6 +160,37 @@ func TestBoxJSON(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestBoxOptionalInstructions(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name       string
+		text       fantasy.Text
+		data, wire string
+	}{
+		{"absent", nil, `{"instructions":null}`, `{"type":"box"}`},
+		{"typed nil", (*fantasy.String)(nil), `{"instructions":null}`, `{"type":"box"}`},
+		{"empty", fantasy.String(""), `{"instructions":""}`, `{"type":"box","instructions":""}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			q := BoxQuestion{Instructions: tt.text}
+			data, err := json.Marshal(q)
+			require.NoError(t, err)
+			require.JSONEq(t, tt.data, string(data))
+			var decoded BoxQuestion
+			require.NoError(t, json.Unmarshal(data, &decoded))
+			if tt.name == "empty" {
+				require.Equal(t, tt.text, decoded.Instructions)
+			} else {
+				require.Nil(t, decoded.Instructions)
+			}
+			model, server := newTestModel(t, answerAll)
+			_, err = model.Decide(t.Context(), imageCall(q))
+			require.NoError(t, err)
+			require.JSONEq(t, tt.wire, server.last(t).question(t, "q"))
+		})
+	}
+}
+
 func TestBoxDecisionJSONRoundTrip(t *testing.T) {
 	t.Parallel()
 	call := allQuestionsCall()

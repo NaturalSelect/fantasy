@@ -24,8 +24,8 @@ var _ fantasy.EmbeddingModelProvider = (*provider)(nil)
 // model ID. There is no default model.
 //
 // What a model accepts is decided by the service, not by this package.
-// gemini-embedding-2 embeds text, images, audio, video and PDFs, turns the
-// parts of one input into one vector, and rejects a task type.
+// gemini-embedding-2 embeds text, images, audio, video and PDFs and produces
+// one vector for all parts of an input.
 // gemini-embedding-001 embeds text only and takes a task type.
 //
 // NOTE: On Vertex AI the SDK sends models whose final name segment contains
@@ -87,6 +87,18 @@ func (m *embeddingModel) Embed(ctx context.Context, call fantasy.EmbeddingCall) 
 		return nil, err
 	}
 
+	if backend == genai.BackendVertexAI && strings.Contains(modelName(m.modelID), "maas") && len(contents) > 1 {
+		return nil, invalidEmbeddingArgument("Vertex MaaS embedding models accept only one input per request")
+	}
+	predict := usesVertexPredict(backend, m.modelID)
+	if predict {
+		for i, content := range contents {
+			if content.Parts[0].Text == "" {
+				return nil, invalidEmbeddingArgument("input %d: the Vertex :predict route requires text in the first part", i)
+			}
+		}
+	}
+
 	config := &genai.EmbedContentConfig{
 		DocumentOcr:          options.DocumentOCR,
 		AudioTrackExtraction: options.AudioTrackExtraction,
@@ -103,16 +115,17 @@ func (m *embeddingModel) Embed(ctx context.Context, call fantasy.EmbeddingCall) 
 
 	// NOTE: The SDK sends the request once because the client has no retry
 	// options, so retrying is left to the caller.
-	response, err := m.client.Models.EmbedContent(withEmbeddingCallUA(ctx, call), m.modelID, contents, config)
+	ctx, errorResponse := captureErrorResponse(withEmbeddingCallUA(ctx, call))
+	response, err := m.client.Models.EmbedContent(ctx, m.modelID, contents, config)
 	if err != nil {
-		return nil, toProviderErr(err)
+		return nil, errorResponse.toProviderErr(err)
 	}
 
 	result, err := m.toEmbeddingResponse(response, len(contents))
 	if err != nil {
 		return nil, err
 	}
-	if usesVertexPredict(backend, m.modelID) {
+	if predict {
 		if options.DocumentOCR != nil {
 			result.Warnings = append(result.Warnings, unsupportedSettingWarning("document_ocr", "ignored by the Vertex :predict route"))
 		}
@@ -208,7 +221,11 @@ func (m *embeddingModel) toEmbeddingResponse(response *genai.EmbedContentRespons
 			completeStatistics = false
 			continue
 		}
-		statisticsTokens += int64(embedding.Statistics.TokenCount)
+		if embedding.Statistics.TokenCount > 0 {
+			statisticsTokens += int64(embedding.Statistics.TokenCount)
+		} else {
+			completeStatistics = false
+		}
 		if embedding.Statistics.Truncated {
 			warnings = append(warnings, fantasy.CallWarning{Type: fantasy.CallWarningTypeOther, Message: fmt.Sprintf("input %d was truncated by the service", i)})
 		}

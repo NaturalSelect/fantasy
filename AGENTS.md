@@ -18,7 +18,8 @@
 ## Project Layout
 
 - `/` — Core package `fantasy`: Provider, LanguageModel, Agent, Content, Tool, errors, retry
-- `/providers/{openai,anthropic,google,bedrock,azure,openrouter,openaicompat,vercel,kronk}`
+- `/image.go`, `/decision.go`, `/embedding.go` — Optional capability types
+- `/providers/{openai,anthropic,google,bedrock,azure,openrouter,openaicompat,vercel,kronk,typesafe}`
 - `/object` — Typed structured outputs: `object.Generate[T]`, `object.Stream[T]`
 - `/schema`, `/jsonrepair` — JSON schema generation and repair utilities
 - `/providertests` — Integration tests with VCR cassettes in `testdata/`

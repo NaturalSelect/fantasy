@@ -7,7 +7,10 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -17,6 +20,7 @@ import (
 
 	"charm.land/fantasy"
 	"google.golang.org/genai"
+	"google.golang.org/genai/interactions/models/apierrors"
 	"google.golang.org/genai/interactions/models/decisions"
 	gi "google.golang.org/genai/interactions/models/interactions"
 	"google.golang.org/genai/interactions/models/operations"
@@ -54,6 +58,9 @@ func (a *provider) DecisionModel(ctx context.Context, modelID string) (fantasy.D
 	if err != nil {
 		return nil, err
 	}
+	hc := client.ClientConfig().HTTPClient
+	hc.Transport = decisionResponseTransport{hc.Transport}
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &decisionModel{
 		modelID:  cmp.Or(modelID, DefaultDecisionModel),
 		provider: a.options.name,
@@ -85,23 +92,59 @@ func (m *decisionModel) Decide(ctx context.Context, call fantasy.DecisionCall) (
 		return nil, err
 	}
 
+	var failedResponse *http.Response
+	ctx = context.WithValue(ctx, decisionResponseKey{}, &failedResponse)
 	// NOTE: The SDK retries 408, 409, 429 and 5XX by default, but retries belong to the agent.
 	result, err := m.client.Decisions.Create(withDecisionCallUA(ctx, call), operations.CreateDecisionRequest{
+		APIVersion: new("v1beta"),
 		Body: decisions.CreateDecisionRequest{
 			Model:     m.modelID,
 			Input:     input,
 			Questions: questions,
 		},
 	}, operations.WithRetries(retry.Config{Strategy: "none"}))
+	apiErr, isAPIError := errors.AsType[*apierrors.APIError](err)
+	if failedResponse != nil {
+		if !isAPIError {
+			defer failedResponse.Body.Close()
+			body, _ := io.ReadAll(failedResponse.Body)
+			apiErr = apierrors.NewAPIError("API error occurred", failedResponse.StatusCode, string(body), failedResponse)
+		}
+		return nil, decisionHTTPError(apiErr)
+	}
 	if err != nil {
-		// NOTE: genai does not export a distinct error type for response decoding failures.
-		if strings.HasPrefix(err.Error(), "error unmarshaling json response body:") {
+		// NOTE: A 2xx with an unexpected content type produces an APIError; malformed JSON produces an untyped error.
+		if isAPIError || strings.HasPrefix(err.Error(), "error unmarshaling json response body:") {
 			return nil, &fantasy.Error{Title: "invalid response", Message: "could not decode the decision response", Cause: err}
 		}
 		return nil, toProviderErr(err)
 	}
 	defer result.HTTPMeta.Response.Body.Close()
 	return m.toResponse(call, result)
+}
+
+type decisionResponseKey struct{}
+
+type decisionResponseTransport struct{ http.RoundTripper }
+
+func (t decisionResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	// NOTE: The SDK treats every status outside 4xx/5xx as a potential success and drops its metadata on JSON decode errors.
+	if resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		if dst, ok := req.Context().Value(decisionResponseKey{}).(**http.Response); ok {
+			*dst = resp
+		}
+	}
+	return resp, err
+}
+
+func decisionHTTPError(err *apierrors.APIError) *fantasy.ProviderError {
+	pe := toInteractionsProviderErr(err, err)
+	if resp := err.RawResponse; resp != nil && resp.Request != nil && resp.Request.URL != nil {
+		u := resp.Request.URL
+		pe.URL = (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, RawPath: u.RawPath}).String()
+	}
+	return pe
 }
 
 func invalidDecisionArgument(format string, args ...any) error {
@@ -355,19 +398,26 @@ func toAnswer(name string, question fantasy.Question, raw decisionAnswer) (fanta
 		}
 		return fantasy.NoulAnswer{Probability: *raw.Noul, Confidence: raw.Confidence}, nil
 	case fantasy.ChoiceQuestion:
-		options := make(map[string]bool, len(q.Options))
-		for _, opt := range q.Options {
-			options[opt.Name] = true
-		}
-		if !options[raw.Choice] {
-			return nil, invalidDecisionResponse("the answer to question %q chose unknown option %q", name, raw.Choice)
+		if len(raw.Probabilities) != len(q.Options) {
+			return nil, invalidDecisionResponse("the answer to question %q must give a probability for each option", name)
 		}
 		probabilities := make(map[string]float64, len(raw.Probabilities))
-		for key, probability := range raw.Probabilities {
-			if !options[key] {
-				return nil, invalidDecisionResponse("the answer to question %q has a probability for unknown option %q", name, key)
+		var highest float64
+		for _, option := range q.Options {
+			p := raw.Probabilities[option.Name]
+			if p == nil {
+				return nil, invalidDecisionResponse("the answer to question %q has no probability for option %q", name, option.Name)
 			}
-			probabilities[key] = *probability
+			probabilities[option.Name] = *p
+			highest = max(highest, *p)
+		}
+		winner, ok := probabilities[raw.Choice]
+		if !ok {
+			return nil, invalidDecisionResponse("the answer to question %q chose unknown option %q", name, raw.Choice)
+		}
+		// NOTE: Opposite endpoints contradict the winner without having to infer the precision of rounded probabilities.
+		if winner == 0 && highest == 1 {
+			return nil, invalidDecisionResponse("the answer to question %q chose an impossible option over a certain one", name)
 		}
 		return fantasy.ChoiceAnswer{Choice: raw.Choice, Probabilities: probabilities, Confidence: raw.Confidence}, nil
 	case fantasy.ScoreQuestion:
@@ -386,6 +436,9 @@ func toScoreAnswer(name string, question fantasy.ScoreQuestion, raw decisionAnsw
 			return 0, invalidDecisionResponse("the answer to question %q has an invalid level %q", name, key)
 		}
 		return level, nil
+	}
+	if len(raw.Probabilities) != len(question.Levels) {
+		return nil, invalidDecisionResponse("the answer to question %q must give a probability for each level", name)
 	}
 	probabilities := make(map[int]float64, len(raw.Probabilities))
 	for key, probability := range raw.Probabilities {

@@ -2,6 +2,7 @@ package typesafe
 
 import (
 	"encoding/json"
+	"reflect"
 
 	"charm.land/fantasy"
 )
@@ -18,11 +19,20 @@ type BoxQuestion struct {
 }
 
 type boxQuestionJSON struct {
-	Instructions string `json:"instructions"`
+	Instructions *string `json:"instructions"`
+}
+
+func (q BoxQuestion) instructions() (*string, error) {
+	v := reflect.ValueOf(q.Instructions)
+	if !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
+		return nil, nil
+	}
+	s, err := q.Instructions.DecisionText()
+	return &s, err
 }
 
 func (q BoxQuestion) MarshalJSON() ([]byte, error) {
-	text, err := fantasy.RenderText(q.Instructions)
+	text, err := q.instructions()
 	if err != nil {
 		return nil, err
 	}
@@ -34,7 +44,10 @@ func (q *BoxQuestion) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
 	}
-	q.Instructions = fantasy.String(v.Instructions)
+	q.Instructions = nil
+	if v.Instructions != nil {
+		q.Instructions = fantasy.String(*v.Instructions)
+	}
 	return nil
 }
 

@@ -157,6 +157,21 @@ func TestImageModel_Gemini(t *testing.T) {
 		require.Equal(t, "add a hat", parts[1].(map[string]any)["text"])
 	})
 
+	t.Run("reference image with inferred MIME type", func(t *testing.T) {
+		model, request := newGeminiImageModel(t, geminiImageResponse(inlineImagePart("edited")), "gemini-image")
+		_, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "edit", Files: []fantasy.FilePart{{Data: []byte("\xff\xd8\xff\xe0")}}})
+		require.NoError(t, err)
+		parts := request.body["contents"].([]any)[0].(map[string]any)["parts"].([]any)
+		require.Equal(t, "image/jpeg", parts[0].(map[string]any)["inlineData"].(map[string]any)["mimeType"])
+	})
+
+	t.Run("non-image reference", func(t *testing.T) {
+		model, request := newGeminiImageModel(t, geminiImageResponse(inlineImagePart("edited")), "gemini-image")
+		_, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "edit", Files: []fantasy.FilePart{{Data: []byte("text")}}})
+		requireImageError(t, err, "invalid argument")
+		require.Empty(t, request.path)
+	})
+
 	t.Run("should warn about unsupported settings", func(t *testing.T) {
 		t.Parallel()
 
@@ -255,6 +270,17 @@ func TestImageModel_InvalidArguments(t *testing.T) {
 			}
 		})
 	}
+	for name, call := range map[string]fantasy.ImageCall{
+		"Imagen count above four": {Prompt: "a cat", N: new(int64(5))},
+		"Imagen negative seed":    {Prompt: "a cat", Seed: new(int64(-1))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			model, request := newVertexImageModel(t, imagenResponse(imagenPrediction("cat")), "imagen-4.0-generate-001")
+			_, err := model.Generate(t.Context(), call)
+			requireImageError(t, err, "invalid argument")
+			require.Empty(t, request.path)
+		})
+	}
 	t.Run("Imagen count overflow", func(t *testing.T) {
 		model, request := newVertexImageModel(t, nil, "imagen-4.0-generate-001")
 		_, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "a cat", N: new(int64(1 << 32))})
@@ -303,12 +329,41 @@ func TestImageModel_InvalidResponses(t *testing.T) {
 	t.Run("filtered candidate without content", func(t *testing.T) {
 		model, _ := newGeminiImageModel(t, map[string]any{"candidates": []any{map[string]any{"finishReason": "SAFETY"}}}, "gemini-2.5-flash-image")
 		_, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "a cat"})
-		requireImageError(t, err, "no image generated")
+		require.Contains(t, requireImageError(t, err, "no image generated").Message, "SAFETY")
+	})
+	t.Run("blocked prompt", func(t *testing.T) {
+		model, _ := newGeminiImageModel(t, map[string]any{"promptFeedback": map[string]any{"blockReason": "BLOCKLIST", "blockReasonMessage": "blocked prompt text"}}, "gemini-image")
+		_, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "a cat"})
+		message := requireImageError(t, err, "no image generated").Message
+		require.Contains(t, message, "BLOCKLIST")
+		require.Contains(t, message, "blocked prompt text")
 	})
 	t.Run("null generated image", func(t *testing.T) {
 		_, err := imagenImageResponse(&genai.GenerateImagesResponse{GeneratedImages: []*genai.GeneratedImage{nil}}, 1, nil)
 		requireImageError(t, err, "invalid response")
 	})
+}
+
+func TestImageModel_NonImageOutput(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		id   string
+		body map[string]any
+	}{
+		{"gemini-image", geminiImageResponse(inlineImagePart("cat"), map[string]any{"inlineData": map[string]any{"mimeType": "audio/mpeg", "data": encodeImage("sound")}})},
+		{"imagen-4.0-generate-001", imagenResponse(imagenPrediction("cat"), map[string]any{"mimeType": "audio/mpeg", "bytesBase64Encoded": encodeImage("sound")})},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			model, _ := newVertexImageModel(t, tc.body, tc.id)
+			response, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "a cat"})
+			require.NoError(t, err)
+			require.Len(t, response.Images, 1)
+			require.Equal(t, []byte("cat"), response.Images[0].Data)
+			require.Len(t, response.Warnings, 1)
+			require.Equal(t, fantasy.CallWarningTypeOther, response.Warnings[0].Type)
+			require.Contains(t, response.Warnings[0].Message, "audio/mpeg")
+		})
+	}
 }
 
 func TestImageModel_ResourceNamesAndMIME(t *testing.T) {
@@ -552,7 +607,7 @@ func TestImageModel_Imagen(t *testing.T) {
 			Prompt: "add a hat",
 			Files:  []fantasy.FilePart{{Data: []byte("cat"), MediaType: "image/png"}},
 		})
-		require.ErrorContains(t, err, "reference images")
+		require.Contains(t, requireImageError(t, err, "invalid argument").Message, "this adapter")
 		require.Empty(t, request.path)
 	})
 

@@ -3,8 +3,11 @@ package openai
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
+	"strings"
 
 	"charm.land/fantasy"
 	"github.com/charmbracelet/openai-go"
@@ -64,7 +67,18 @@ func (m embeddingModel) Embed(ctx context.Context, call fantasy.EmbeddingCall) (
 		return nil, toProviderErr(err)
 	}
 
-	return m.toEmbeddingResponse(response, len(texts))
+	result, err := m.toEmbeddingResponse(response, len(texts))
+	if err != nil {
+		return nil, err
+	}
+	if want := call.Dimensions; want != nil && int64(len(result.Embeddings[0])) != *want {
+		result.Warnings = append(result.Warnings, fantasy.CallWarning{
+			Type:    fantasy.CallWarningTypeUnsupportedSetting,
+			Setting: "dimensions",
+			Message: fmt.Sprintf("requested %d dimensions, provider returned %d", *want, len(result.Embeddings[0])),
+		})
+	}
+	return result, nil
 }
 
 func embeddingProviderOptions(call fantasy.EmbeddingCall) (*EmbeddingProviderOptions, error) {
@@ -134,13 +148,14 @@ func (m embeddingModel) toEmbeddingResponse(response *openai.CreateEmbeddingResp
 		if field.Valid() != response.Data[0].JSON.Index.Valid() {
 			return nil, invalidEmbeddingResponse("only some embeddings have an index")
 		}
-		index := item.Index
-		if !field.Valid() {
-			if raw := field.Raw(); raw != "" && raw != "null" {
+		// NOTE: some compatible backends omit every index and return vectors in input order.
+		index := int64(pos)
+		if raw := field.Raw(); raw != "" && raw != "null" {
+			var err error
+			index, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil {
 				return nil, invalidEmbeddingResponse("embedding %d has an invalid index", pos)
 			}
-			// NOTE: some compatible backends omit every index and return vectors in input order.
-			index = int64(pos)
 		}
 		if index < 0 || index >= int64(inputs) {
 			return nil, invalidEmbeddingResponse("embedding index %d is out of range for %d inputs", index, inputs)
@@ -151,12 +166,20 @@ func (m embeddingModel) toEmbeddingResponse(response *openai.CreateEmbeddingResp
 		if len(item.Embedding) == 0 {
 			return nil, invalidEmbeddingResponse("embedding %d is empty", index)
 		}
+		// NOTE: the SDK coerces booleans and numeric strings. encoding/json rejects
+		// both, but accepts a null coordinate as zero, so check for null separately.
+		if raw := item.JSON.Embedding.Raw(); raw != "" && (strings.Contains(raw, "null") || json.Unmarshal([]byte(raw), &item.Embedding) != nil) {
+			return nil, invalidEmbeddingResponse("embedding %d must contain only numbers", index)
+		}
 		vector := make([]float32, len(item.Embedding))
 		for i, value := range item.Embedding {
 			vector[i] = float32(value)
 			if v := float64(vector[i]); math.IsInf(v, 0) || math.IsNaN(v) {
 				return nil, invalidEmbeddingResponse("embedding %d value %d is not finite as float32", index, i)
 			}
+		}
+		if pos > 0 && len(vector) != len(response.Data[0].Embedding) {
+			return nil, invalidEmbeddingResponse("embedding %d has width %d, expected %d", index, len(vector), len(response.Data[0].Embedding))
 		}
 		embeddings[index] = vector
 	}

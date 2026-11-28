@@ -2,6 +2,7 @@ package fantasy
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -96,6 +97,50 @@ func TestDecisionJSON_CustomTypes(t *testing.T) {
 	require.NoError(t, json.Unmarshal(encoded, &raw))
 	require.JSONEq(t, `{"q":{"type":"test.custom","data":{"result":true}}}`, string(raw.Answers))
 	require.Equal(t, response, roundTripJSON(t, response))
+}
+
+func TestDecisionJSON_InvalidValues(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		field  string
+		target any
+		types  []string
+	}{
+		{"questions", new(DecisionCall), []string{"noul", "choice", "score", "test.custom"}},
+		{"answers", new(DecisionResponse), []string{"noul", "choice", "score", "test.custom", "refusal"}},
+	} {
+		for _, typ := range tc.types {
+			t.Run(tc.field+"/null/"+typ, func(t *testing.T) {
+				data := fmt.Sprintf(`{%q:{"q":{"type":%q,"data":null}}}`, tc.field, typ)
+				require.ErrorContains(t, json.Unmarshal([]byte(data), tc.target), "null")
+			})
+		}
+		t.Run(tc.field+"/duplicate", func(t *testing.T) {
+			data := fmt.Sprintf(`{%q:{"q":{"type":"noul","data":{}},"\u0071":{"type":"choice","data":{}}}}`, tc.field)
+			require.ErrorContains(t, json.Unmarshal([]byte(data), tc.target), "duplicate")
+		})
+	}
+}
+
+func TestDecisionRegistry_RejectsMisuse(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		register func()
+	}{
+		{"nil question decoder", func() { RegisterQuestionType("test.nil", nil) }},
+		{"nil answer decoder", func() { RegisterAnswerType("test.nil", nil) }},
+		{"duplicate question", func() { RegisterQuestionType(QuestionTypeNoul, decodeBuiltinQuestion[ChoiceQuestion]) }},
+		{"duplicate answer", func() { RegisterAnswerType(QuestionTypeNoul, decodeBuiltinAnswer[ChoiceAnswer]) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) { require.Panics(t, tc.register) })
+	}
+	q, err := decodeQuestion(QuestionTypeNoul, []byte(`{}`))
+	require.NoError(t, err)
+	require.IsType(t, NoulQuestion{}, q)
+	a, err := decodeAnswer(QuestionTypeNoul, []byte(`{}`))
+	require.NoError(t, err)
+	require.IsType(t, NoulAnswer{}, a)
 }
 
 func TestDecisionJSON_UnknownTypes(t *testing.T) {

@@ -2,6 +2,7 @@ package fantasy
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -34,6 +35,60 @@ func roundTripJSON[T any](t *testing.T, v T) T {
 	var got T
 	require.NoError(t, json.Unmarshal(data, &got))
 	return got
+}
+
+type sliceOptions []string
+
+func (sliceOptions) Options()                     {}
+func (sliceOptions) MarshalJSON() ([]byte, error) { return []byte(`[]`), nil }
+func (sliceOptions) UnmarshalJSON([]byte) error   { return nil }
+
+func TestCallJSON_NilProviderOptions(t *testing.T) {
+	t.Parallel()
+
+	keep := new(roundTripProviderData("option"))
+	opts := ProviderOptions{"keep": keep, "absent": nil, "typed": (*roundTripProviderData)(nil), "slice": sliceOptions(nil)}
+	image := &ImageCall{ProviderOptions: opts}
+	embedding := &EmbeddingCall{ProviderOptions: opts}
+	decision := &DecisionCall{ProviderOptions: opts}
+	for _, tc := range []struct {
+		name    string
+		call    any
+		options *ProviderOptions
+	}{
+		{"image", image, &image.ProviderOptions},
+		{"embedding", embedding, &embedding.ProviderOptions},
+		{"decision", decision, &decision.ProviderOptions},
+	} {
+		t.Run(tc.name+"/marshal", func(t *testing.T) {
+			data, err := json.Marshal(tc.call)
+			require.NoError(t, err)
+			var wire struct {
+				Options json.RawMessage `json:"provider_options"`
+			}
+			require.NoError(t, json.Unmarshal(data, &wire))
+			require.JSONEq(t, `{"keep":{"type":"test.round_trip","data":"option"}}`, string(wire.Options))
+		})
+		t.Run(tc.name+"/unmarshal", func(t *testing.T) {
+			require.NoError(t, json.Unmarshal([]byte(`{"provider_options":{"absent":null,"keep":{"type":"test.round_trip","data":"option"}}}`), tc.call))
+			require.Equal(t, ProviderOptions{"keep": keep}, *tc.options)
+		})
+	}
+}
+
+func TestEmbeddingResponse_VectorJSON(t *testing.T) {
+	t.Parallel()
+
+	for _, invalid := range []string{`[[null]]`, `[null]`} {
+		t.Run(invalid, func(t *testing.T) {
+			err := json.Unmarshal([]byte(`{"embeddings":`+invalid+`}`), new(EmbeddingResponse))
+			require.ErrorContains(t, err, "null")
+		})
+	}
+	want := EmbeddingResponse{Embeddings: [][]float32{{math.MaxFloat32, -math.MaxFloat32, math.SmallestNonzeroFloat32, math.Float32frombits(1 << 31)}}}
+	got := roundTripJSON(t, want)
+	require.Equal(t, want, got)
+	require.Equal(t, uint32(1<<31), math.Float32bits(got.Embeddings[0][3]))
 }
 
 func TestEmbeddingCall_JSON(t *testing.T) {

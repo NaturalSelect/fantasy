@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 
@@ -46,6 +47,15 @@ func (m imageModel) Generate(ctx context.Context, call fantasy.ImageCall) (*fant
 	if call.Prompt == "" {
 		return nil, &fantasy.Error{Title: "invalid argument", Message: "image prompt is empty"}
 	}
+	if call.N != nil && *call.N > 10 {
+		return nil, &fantasy.Error{Title: "invalid argument", Message: "n must be between 1 and 10"}
+	}
+	if m.modelID == "dall-e-3" && len(call.Files) == 0 && call.N != nil && *call.N != 1 {
+		return nil, &fantasy.Error{Title: "invalid argument", Message: "dall-e-3 requires n = 1"}
+	}
+	if strings.HasPrefix(m.modelID, "gpt-image") && len(call.Files) > 16 {
+		return nil, &fantasy.Error{Title: "invalid argument", Message: "GPT image edits accept at most 16 input images"}
+	}
 	options, err := imageProviderOptions(call)
 	if err != nil {
 		return nil, err
@@ -57,7 +67,11 @@ func (m imageModel) Generate(ctx context.Context, call fantasy.ImageCall) (*fant
 	if len(call.Files) == 0 {
 		response, err = m.client.Images.Generate(ctx, m.generateParams(call, options), requestOptions...)
 	} else {
-		response, err = m.client.Images.Edit(ctx, m.editParams(call, options), requestOptions...)
+		params, paramsErr := m.editParams(call, options)
+		if paramsErr != nil {
+			return nil, paramsErr
+		}
+		response, err = m.client.Images.Edit(ctx, params, requestOptions...)
 	}
 	if err != nil {
 		return nil, toProviderErr(err)
@@ -93,21 +107,12 @@ func imageCallWarnings(call fantasy.ImageCall, options *ImageProviderOptions) []
 			Setting: "seed",
 		})
 	}
-	if len(call.Files) > 0 {
-		if options.Moderation != nil {
-			warnings = append(warnings, fantasy.CallWarning{
-				Type:    fantasy.CallWarningTypeUnsupportedSetting,
-				Setting: "moderation",
-				Message: "not supported when editing images",
-			})
-		}
-		if options.Style != nil {
-			warnings = append(warnings, fantasy.CallWarning{
-				Type:    fantasy.CallWarningTypeUnsupportedSetting,
-				Setting: "style",
-				Message: "not supported when editing images",
-			})
-		}
+	if len(call.Files) > 0 && options.Style != nil {
+		warnings = append(warnings, fantasy.CallWarning{
+			Type:    fantasy.CallWarningTypeUnsupportedSetting,
+			Setting: "style",
+			Message: "not supported when editing images",
+		})
 	}
 	return warnings
 }
@@ -153,23 +158,32 @@ func (m imageModel) generateParams(call fantasy.ImageCall, options *ImageProvide
 	return params
 }
 
-func (m imageModel) editParams(call fantasy.ImageCall, options *ImageProviderOptions) openai.ImageEditParams {
+func (m imageModel) editParams(call fantasy.ImageCall, options *ImageProviderOptions) (openai.ImageEditParams, error) {
 	params := openai.ImageEditParams{
 		Model:  m.modelID,
 		Prompt: call.Prompt,
 		Size:   openai.ImageEditParamsSize(call.Size),
 	}
-	if len(call.Files) == 1 {
-		params.Image.OfFile = toImageUpload(call.Files[0])
-	} else {
-		readers := make([]io.Reader, 0, len(call.Files))
-		for _, file := range call.Files {
-			readers = append(readers, toImageUpload(file))
+	for _, file := range call.Files {
+		upload, err := toImageUpload(file)
+		if err != nil {
+			return params, err
 		}
-		params.Image.OfFileArray = readers
+		if len(call.Files) == 1 {
+			params.Image.OfFile = upload
+		} else {
+			params.Image.OfFileArray = append(params.Image.OfFileArray, upload)
+		}
 	}
 	if call.Mask != nil {
-		params.Mask = toImageUpload(*call.Mask)
+		mask, err := toImageUpload(*call.Mask)
+		if err != nil {
+			return params, err
+		}
+		params.Mask = mask
+	}
+	if options.Moderation != nil {
+		params.SetExtraFields(map[string]any{"moderation": *options.Moderation})
 	}
 	if call.N != nil {
 		params.N = param.NewOpt(*call.N)
@@ -192,20 +206,29 @@ func (m imageModel) editParams(call fantasy.ImageCall, options *ImageProviderOpt
 	if options.User != nil {
 		params.User = param.NewOpt(*options.User)
 	}
-	return params
+	return params, nil
 }
 
-// toImageUpload turns a file into a multipart upload. The API reads the image
-// type from the file name, so a missing name is derived from the media type.
-func toImageUpload(file fantasy.FilePart) io.Reader {
+// NOTE: the API reads the image type from the filename, so derive a missing name from the media type.
+func toImageUpload(file fantasy.FilePart) (io.Reader, error) {
+	if file.MediaType == "" {
+		file.MediaType = http.DetectContentType(file.Data)
+		if !strings.HasPrefix(file.MediaType, "image/") {
+			return nil, &fantasy.Error{Title: "invalid argument", Message: "could not detect an image media type"}
+		}
+	}
+	mediaType, _, err := mime.ParseMediaType(file.MediaType)
+	if err != nil {
+		return nil, &fantasy.Error{Title: "invalid argument", Message: "invalid image media type", Cause: err}
+	}
 	filename := file.Filename
 	if filename == "" {
 		filename = "image"
-		if subtype, ok := strings.CutPrefix(file.MediaType, "image/"); ok {
+		if subtype, ok := strings.CutPrefix(mediaType, "image/"); ok {
 			filename += "." + subtype
 		}
 	}
-	return openai.File(bytes.NewReader(file.Data), filename, file.MediaType)
+	return openai.File(bytes.NewReader(file.Data), filename, file.MediaType), nil
 }
 
 func toImageResponse(response *openai.ImagesResponse, warnings []fantasy.CallWarning) (*fantasy.ImageResponse, error) {
@@ -213,18 +236,20 @@ func toImageResponse(response *openai.ImagesResponse, warnings []fantasy.CallWar
 		return nil, &fantasy.Error{Title: "invalid response", Message: "provider returned nil response"}
 	}
 
-	urlOnly := 0
+	urlOnly, empty := 0, 0
 	images := make([]fantasy.FileContent, 0, len(response.Data))
 	for _, image := range response.Data {
-		if image.B64JSON == "" {
-			if image.URL != "" {
-				urlOnly++
-			}
-			continue
-		}
 		data, err := base64.StdEncoding.DecodeString(image.B64JSON)
 		if err != nil {
 			return nil, &fantasy.Error{Title: "invalid response", Message: "generated image is not valid base64", Cause: err}
+		}
+		if len(data) == 0 {
+			if image.URL != "" {
+				urlOnly++
+			} else {
+				empty++
+			}
+			continue
 		}
 		var mediaType string
 		if response.OutputFormat != "" {
@@ -248,6 +273,9 @@ func toImageResponse(response *openai.ImagesResponse, warnings []fantasy.CallWar
 	}
 	if len(images) == 0 {
 		return nil, &fantasy.Error{Title: "no image generated", Message: "the response contained no image data"}
+	}
+	if empty > 0 {
+		warnings = append(warnings, fantasy.CallWarning{Type: fantasy.CallWarningTypeOther, Message: fmt.Sprintf("empty images skipped: %d", empty)})
 	}
 
 	return &fantasy.ImageResponse{

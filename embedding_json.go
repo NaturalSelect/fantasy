@@ -1,7 +1,9 @@
 package fantasy
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -80,28 +82,37 @@ func (c *EmbeddingCall) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		Inputs          []EmbeddingInput `json:"inputs"`
 		Dimensions      *int64           `json:"dimensions"`
-		ProviderOptions rawProviderData  `json:"provider_options"`
+		ProviderOptions ProviderOptions  `json:"provider_options"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
-	options, err := wire.ProviderOptions.options()
-	if err != nil {
-		return err
-	}
 	c.Inputs = wire.Inputs
 	c.Dimensions = wire.Dimensions
-	c.ProviderOptions = options
+	c.ProviderOptions = wire.ProviderOptions
+	return nil
+}
+
+type embeddingVectors [][]float32
+
+func (v *embeddingVectors) UnmarshalJSON(data []byte) error {
+	if err := json.Unmarshal(data, (*[][]float32)(v)); err != nil {
+		return err
+	}
+	// NOTE: In a decoded array of numbers, null can only be a vector or component; checking the bytes avoids allocating a pointer per float.
+	if *v != nil && bytes.Contains(data, []byte("null")) {
+		return errors.New("embedding vectors and their components must not be null")
+	}
 	return nil
 }
 
 func (r *EmbeddingResponse) UnmarshalJSON(data []byte) error {
 	var wire struct {
-		Embeddings       [][]float32     `json:"embeddings"`
-		Model            string          `json:"model"`
-		Usage            Usage           `json:"usage"`
-		Warnings         rawWarnings     `json:"warnings"`
-		ProviderMetadata rawProviderData `json:"provider_metadata"`
+		Embeddings       embeddingVectors `json:"embeddings"`
+		Model            string           `json:"model"`
+		Usage            Usage            `json:"usage"`
+		Warnings         rawWarnings      `json:"warnings"`
+		ProviderMetadata rawProviderData  `json:"provider_metadata"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err

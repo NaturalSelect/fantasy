@@ -2,6 +2,8 @@ package fantasy
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 )
 
@@ -178,6 +180,9 @@ func decodeDecisionValues[T any](raw rawDecisionValues, kind string, decode func
 	}
 	values := make(map[string]T, len(raw))
 	for name, v := range raw {
+		if len(v.Data) == 0 || string(v.Data) == "null" {
+			return nil, fmt.Errorf("%s %q: data must not be missing or null", kind, name)
+		}
 		item, err := decode(v.Type, v.Data)
 		if err != nil {
 			return nil, fmt.Errorf("%s %q: %w", kind, name, err)
@@ -203,9 +208,9 @@ func (c *DecisionCall) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		Input           rawMessageParts   `json:"input"`
 		Questions       rawDecisionValues `json:"questions"`
-		ProviderOptions rawProviderData   `json:"provider_options"`
+		ProviderOptions ProviderOptions   `json:"provider_options"`
 	}
-	if err := json.Unmarshal(data, &wire); err != nil {
+	if err := jsonv2.Unmarshal(data, &wire, json.DefaultOptionsV1(), jsontext.AllowDuplicateNames(false)); err != nil {
 		return err
 	}
 	input, err := wire.Input.decode()
@@ -216,13 +221,9 @@ func (c *DecisionCall) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
-	options, err := wire.ProviderOptions.options()
-	if err != nil {
-		return err
-	}
 	c.Input = input
 	c.Questions = questions
-	c.ProviderOptions = options
+	c.ProviderOptions = wire.ProviderOptions
 	return nil
 }
 
@@ -246,7 +247,7 @@ func (r *DecisionResponse) UnmarshalJSON(data []byte) error {
 		Warnings         rawWarnings       `json:"warnings"`
 		ProviderMetadata rawProviderData   `json:"provider_metadata"`
 	}
-	if err := json.Unmarshal(data, &wire); err != nil {
+	if err := jsonv2.Unmarshal(data, &wire, json.DefaultOptionsV1(), jsontext.AllowDuplicateNames(false)); err != nil {
 		return err
 	}
 	answers, err := decodeDecisionValues(wire.Answers, "answer", decodeAnswer)

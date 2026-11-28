@@ -46,8 +46,9 @@ fmt.Println(tone.Choice, tone.Probabilities)
 
 ## Behaviour to know
 
-- **Noul has no confidence.** `NoulAnswer.Confidence` is always nil. Choice,
-  Score and Box confidence may also be absent; check for nil before use.
+- **Confidence and probabilities.** Noul has no separate confidence. Choice and
+  Score must include confidence and a probability for every option or level.
+  Box confidence can be null, in which case `BoxAnswer.Confidence` is nil.
 - **Choice order matters.** Options are sent in the order you give them, and
   TypeSafe leans toward the first option.
 - **Limits.** A choice question has 1 to 255 options and a score question has 1
@@ -57,7 +58,7 @@ fmt.Println(tone.Choice, tone.Probabilities)
 - **Score levels.** A level is sent as `Label: Description`, or just the label
   when it has no description. `ScoreAnswer.Legend` is built from your labels.
 - **Model name.** The response `model` field can echo an alias such as
-  `jev-latest` instead of a version.
+  `jev-latest` instead of a version. If omitted, the requested model ID is used.
 
 ## Differences from other decision providers
 

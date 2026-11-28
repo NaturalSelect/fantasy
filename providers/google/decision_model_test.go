@@ -559,6 +559,61 @@ func TestDecisionModel_Errors(t *testing.T) {
 	})
 }
 
+func TestDecisionModel_HTTPStatus(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, contentType, body string
+		status                  int
+	}{
+		{"redirect with an answer", "application/json", `{"answers":{"blue":{"type":"noul","noul":0.9,"confidence":0.9}}}`, http.StatusFound},
+		{"redirect with invalid JSON", "application/json", `{`, http.StatusFound},
+		{"HTML success", "text/html", `<html>not a decision</html>`, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.Header().Set("X-Request-Id", "req-1")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(server.Close)
+			model, err := newGeminiDecisionProvider(t, server).DecisionModel(t.Context(), "")
+			require.NoError(t, err)
+			_, err = model.Decide(t.Context(), blueCall())
+			if tc.status == http.StatusOK {
+				requireFantasyError(t, err, "invalid response", "decision response")
+				return
+			}
+			var pe *fantasy.ProviderError
+			require.ErrorAs(t, err, &pe)
+			require.Equal(t, tc.status, pe.StatusCode)
+			require.Equal(t, "req-1", pe.ResponseHeaders["x-request-id"])
+			require.Equal(t, tc.body, string(pe.ResponseBody))
+		})
+	}
+}
+
+func TestDecisionModel_ErrorURL(t *testing.T) {
+	t.Parallel()
+	server, _ := newDecisionTestServer(t, http.StatusBadRequest, nil)
+	for _, tc := range []struct{ name, baseURL, want string }{
+		{"header key", server.URL, server.URL + "/v1beta/decisions"},
+		{"URL userinfo", strings.Replace(server.URL, "://", "://user:password@", 1), server.URL + "/v1beta/decisions"},
+		{"query key", server.URL + "/proxy?key=query-secret", server.URL + "/proxy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			model, err := newGeminiDecisionProvider(t, server, WithBaseURL(tc.baseURL)).DecisionModel(t.Context(), "")
+			require.NoError(t, err)
+			_, err = model.Decide(t.Context(), blueCall())
+			var pe *fantasy.ProviderError
+			require.ErrorAs(t, err, &pe)
+			require.Equal(t, tc.want, pe.URL)
+		})
+	}
+}
+
 func TestDecisionModel_Response(t *testing.T) {
 	t.Parallel()
 
@@ -757,10 +812,15 @@ func TestDecisionModel_InvalidAnswerValues(t *testing.T) {
 		{"noul below zero", noul, noulAnswerBody(-0.1, 1)},
 		{"confidence above one", noul, noulAnswerBody(0.5, 1.01)},
 		{"confidence overflow", noul, json.RawMessage(`{"type":"noul","noul":0.5,"confidence":1e999}`)},
-		{"unknown choice winner", choice, choiceAnswerBody("bird", map[string]float64{"cat": 1}, 1)},
-		{"unknown choice key", choice, choiceAnswerBody("cat", map[string]float64{"bird": 1}, 1)},
+		{"choice contradicts certain outcome", choice, choiceAnswerBody("cat", map[string]float64{"cat": 0, "dog": 1}, 1)},
+		{"choice missing probabilities", choice, map[string]any{"type": "choice", "choice": "cat", "confidence": 1}},
+		{"choice missing an option", choice, choiceAnswerBody("cat", map[string]float64{"cat": 1}, 1)},
+		{"unknown choice winner", choice, choiceAnswerBody("bird", map[string]float64{"cat": 1, "dog": 0}, 1)},
+		{"unknown choice key", choice, choiceAnswerBody("cat", map[string]float64{"cat": 1, "bird": 0}, 1)},
 		{"choice probability above one", choice, choiceAnswerBody("cat", map[string]float64{"cat": 1.01}, 1)},
 		{"choice confidence below zero", choice, choiceAnswerBody("cat", map[string]float64{"cat": 1}, -0.1)},
+		{"score missing probabilities", score, map[string]any{"type": "score", "score": 0, "confidence": 1}},
+		{"score missing a level", score, scoreAnswerBody(0, map[string]float64{"0": 1}, nil, 1)},
 		{"score negative level", score, scoreAnswerBody(0, map[string]float64{"-1": 1}, nil, 1)},
 		{"score too high level", score, scoreAnswerBody(0, map[string]float64{"2": 1}, nil, 1)},
 		{"score noncanonical level", score, scoreAnswerBody(0, map[string]float64{"01": 1}, nil, 1)},
@@ -788,19 +848,21 @@ func TestDecisionModel_InvalidAnswerValues(t *testing.T) {
 func TestDecisionModel_ExplicitZeroAndRoundedProbabilities(t *testing.T) {
 	t.Parallel()
 	model, _ := newGeminiDecisionModel(t, http.StatusOK, decisionResponseBody(map[string]any{
-		"blue":    noulAnswerBody(0, 0),
-		"quality": scoreAnswerBody(0.5, map[string]float64{"0": 0.51, "1": 0.5}, nil, 0.51),
+		"choice":  choiceAnswerBody("cat", map[string]float64{"cat": 0.5, "dog": 0.501}, 0.5),
+		"quality": scoreAnswerBody(0.5, map[string]float64{"0": 0.51, "1": 0.5, "2": 0}, nil, 0.51),
 	}, nil))
-	call := blueCall()
-	call.Questions["quality"] = fantasy.ScoreQuestion{Instructions: fantasy.String("Rate it"), Levels: scoreLevels(2)}
+	call := questionCall(map[string]fantasy.Question{"choice": fantasy.ChoiceQuestion{
+		Instructions: fantasy.String("Pick one"), Options: []fantasy.ChoiceOption{{Name: "cat"}, {Name: "dog"}},
+	}})
+	call.Questions["quality"] = fantasy.ScoreQuestion{Instructions: fantasy.String("Rate it"), Levels: scoreLevels(3)}
 	response, err := model.Decide(t.Context(), call)
 	require.NoError(t, err)
-	answer, ok := response.Noul("blue")
+	answer, ok := response.Choice("choice")
 	require.True(t, ok)
-	require.Equal(t, fantasy.NoulAnswer{Probability: 0, Confidence: new(0.0)}, answer)
+	require.Equal(t, map[string]float64{"cat": 0.5, "dog": 0.501}, answer.Probabilities)
 	score, ok := response.Score("quality")
 	require.True(t, ok)
-	require.Equal(t, map[int]float64{0: 0.51, 1: 0.5}, score.Probabilities)
+	require.Equal(t, map[int]float64{0: 0.51, 1: 0.5, 2: 0}, score.Probabilities)
 }
 
 func TestDecisionModel_ProviderOptions(t *testing.T) {
@@ -842,6 +904,134 @@ func TestDecisionModel_ErrorHeaderValues(t *testing.T) {
 	var providerErr *fantasy.ProviderError
 	require.ErrorAs(t, err, &providerErr)
 	require.Equal(t, map[string]string{"Retry-After": "7", "retry-after": "7"}, providerErr.ResponseHeaders)
+}
+
+func TestVertexEnvironmentCredentials(t *testing.T) {
+	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "")
+	require.NoError(t, os.Unsetenv("GOOGLE_GENAI_USE_ENTERPRISE"))
+	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "project")
+	t.Setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+	t.Setenv("GOOGLE_VERTEX_BASE_URL", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", t.TempDir()+"/missing.json")
+
+	for _, key := range []string{"", "ignored-env-key"} {
+		t.Setenv("GOOGLE_API_KEY", key)
+		p, err := New(WithHTTPClient(&http.Client{}))
+		require.NoError(t, err)
+		_, err = p.LanguageModel(t.Context(), "gemini-test")
+		require.ErrorContains(t, err, "default credentials")
+	}
+
+	t.Run("express mode needs no ADC", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+		t.Setenv("GOOGLE_CLOUD_LOCATION", "")
+		t.Setenv("GOOGLE_API_KEY", "express-key")
+		server, recorder := newDecisionTestServer(t, http.StatusOK, map[string]any{"models": []any{}})
+		p, err := New(WithBaseURL(server.URL))
+		require.NoError(t, err)
+		client, err := p.(*provider).newClient(t.Context())
+		require.NoError(t, err)
+		_, err = client.Models.List(t.Context(), nil)
+		require.NoError(t, err)
+		require.Equal(t, "express-key", recorder.only(t).header.Get("X-Goog-Api-Key"))
+	})
+}
+
+func TestGeminiSkipAuth(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	for _, tc := range []struct{ name, env, explicit string }{
+		{"ambient key", "ambient-secret", ""},
+		{"explicit key", "", "explicit-secret"},
+		{"no key", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_API_KEY", tc.env)
+			server, recorder := newDecisionTestServer(t, http.StatusOK, blueResponseBody())
+			opts := []Option{WithGeminiAPIKey(tc.explicit), WithBaseURL(server.URL), WithSkipAuth(true)}
+			if tc.env == "" && tc.explicit == "" {
+				opts = append(opts, WithHeaders(map[string]string{"Authorization": "header-secret"}))
+			}
+			p, err := New(opts...)
+			require.NoError(t, err)
+			model, err := p.(fantasy.DecisionModelProvider).DecisionModel(t.Context(), "")
+			require.NoError(t, err)
+			_, err = model.Decide(t.Context(), blueCall())
+			require.NoError(t, err)
+			key := recorder.only(t).header.Get("X-Goog-Api-Key")
+			require.NotEqual(t, "ambient-secret", key)
+			require.NotEqual(t, "explicit-secret", key)
+		})
+	}
+}
+
+func TestGeminiConfigurationErrorRedactsHeaders(t *testing.T) {
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
+	p, err := New(WithGeminiAPIKey(""), WithHeaders(map[string]string{"Authorization": "header-secret"}))
+	require.NoError(t, err)
+	_, err = p.LanguageModel(t.Context(), "gemini-test")
+	require.ErrorContains(t, err, "api key is required")
+	require.NotContains(t, err.Error(), "header-secret")
+}
+
+func TestGeminiAPIVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name, env, wantPrefix string
+	}{
+		{"environment version", "v1alpha", "/v1alpha"},
+		{"default version", "", "/v1beta"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testGeminiAPIVersion(t, tc.env, tc.wantPrefix)
+		})
+	}
+}
+
+func testGeminiAPIVersion(t *testing.T, envVersion, wantPrefix string) {
+	t.Helper()
+	t.Setenv("GOOGLE_GENAI_API_VERSION", envVersion)
+	body := blueResponseBody()
+	body["embeddings"] = []any{map[string]any{"values": []float64{1}}}
+	body["usageMetadata"] = map[string]any{"totalTokenCount": 2}
+	body["candidates"] = []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "blue"}}}, "finishReason": "STOP"}}
+	server, recorder := newDecisionTestServer(t, http.StatusOK, body)
+	p, err := New(WithGeminiAPIKey("test-key"), WithBaseURL(server.URL))
+	require.NoError(t, err)
+	language, err := p.LanguageModel(t.Context(), "gemini-test")
+	require.NoError(t, err)
+	_, err = language.Generate(t.Context(), fantasy.Call{Prompt: fantasy.Prompt{{Role: fantasy.MessageRoleUser, Content: decisionText("test")}}})
+	require.NoError(t, err)
+	embedding, err := p.(fantasy.EmbeddingModelProvider).EmbeddingModel(t.Context(), "gemini-embedding-2")
+	require.NoError(t, err)
+	_, err = embedding.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs("test")})
+	require.NoError(t, err)
+	decision, err := p.(fantasy.DecisionModelProvider).DecisionModel(t.Context(), "")
+	require.NoError(t, err)
+	_, err = decision.Decide(t.Context(), blueCall())
+	require.NoError(t, err)
+	requests := recorder.requests()
+	require.Len(t, requests, 3)
+	require.Equal(t, wantPrefix+"/models/gemini-test:generateContent", requests[0].path)
+	require.Equal(t, wantPrefix+"/models/gemini-embedding-2:batchEmbedContents", requests[1].path)
+	require.Equal(t, "/v1beta/decisions", requests[2].path)
+}
+
+func TestWithHeadersLaterOptionWins(t *testing.T) {
+	t.Parallel()
+	for _, first := range []string{"X-Source", "x-source"} {
+		second := "X-Source"
+		if first == second {
+			second = "x-source"
+		}
+		model, recorder := newGeminiDecisionModel(t, http.StatusOK, blueResponseBody(),
+			WithHeaders(map[string]string{first: "first"}), WithHeaders(map[string]string{second: "second"}))
+		_, err := model.Decide(t.Context(), blueCall())
+		require.NoError(t, err)
+		require.Equal(t, "second", recorder.only(t).header.Get("X-Source"))
+	}
 }
 
 func TestDecisionModel_BackendSelection(t *testing.T) {
@@ -920,7 +1110,7 @@ func TestDecisionModel_OptionNames(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			model, recorder := newGeminiDecisionModel(t, http.StatusOK, decisionResponseBody(map[string]any{
-				"q": choiceAnswerBody(tc.option, map[string]float64{tc.option: 1}, 1),
+				"q": choiceAnswerBody(tc.option, map[string]float64{tc.option: 1, "other": 0}, 1),
 			}, nil))
 			response, err := model.Decide(t.Context(), questionCall(map[string]fantasy.Question{
 				"q": fantasy.ChoiceQuestion{Instructions: fantasy.String("Pick one"), Options: []fantasy.ChoiceOption{{Name: tc.option}, {Name: "other"}}},
@@ -1136,8 +1326,14 @@ func TestDecisionModel_Validation(t *testing.T) {
 		for name := range questions {
 			answers[name] = noulAnswerBody(0.5, 0.5)
 		}
-		answers[longChoice] = choiceAnswerBody("option0", map[string]float64{"option0": 1}, 1)
-		answers["score"] = scoreAnswerBody(0, map[string]float64{"0": 1}, map[string]string{}, 1)
+		optionProbabilities := map[string]float64{"option0": 1}
+		levelProbabilities := map[string]float64{"0": 1}
+		for i := 1; i < 255; i++ {
+			optionProbabilities["option"+strconv.Itoa(i)] = 0
+			levelProbabilities[strconv.Itoa(i)] = 0
+		}
+		answers[longChoice] = choiceAnswerBody("option0", optionProbabilities, 1)
+		answers["score"] = scoreAnswerBody(0, levelProbabilities, map[string]string{}, 1)
 		model, recorder := newGeminiDecisionModel(t, http.StatusOK, decisionResponseBody(answers, nil))
 
 		response, err := model.Decide(t.Context(), questionCall(questions))

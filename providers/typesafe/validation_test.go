@@ -114,12 +114,17 @@ func TestDecide_Canceled(t *testing.T) {
 	t.Run("before the request", func(t *testing.T) {
 		t.Parallel()
 
-		model, _ := newTestModel(t, answerAll)
+		called := false
+		model := modelWithClient(t, func(r *http.Request) (*http.Response, error) {
+			called = true
+			return nil, r.Context().Err()
+		})
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
 		_, err := model.Decide(ctx, noulCall())
-		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, context.Canceled, err)
+		require.False(t, called)
 		var providerErr *fantasy.ProviderError
 		require.False(t, errors.As(err, &providerErr), "a cancellation is not a provider error")
 	})

@@ -19,6 +19,25 @@ func imageCall(question fantasy.Question) fantasy.DecisionCall {
 func TestDecide_Headers(t *testing.T) {
 	t.Parallel()
 
+	t.Run("case variants", func(t *testing.T) {
+		t.Parallel()
+		model, server := newTestModel(
+			t, answerAll,
+			WithHeaders(map[string]string{"x-first": "earlier"}),
+			WithHeaders(map[string]string{"X-First": "later", "X-Second": "upper", "x-second": "lower"}),
+		)
+		call := noulCall()
+		call.Headers = map[string]string{"X-Third": "upper", "x-third": "lower"}
+		for range 64 {
+			_, err := model.Decide(t.Context(), call)
+			require.NoError(t, err)
+			header := server.last(t).header
+			require.Equal(t, "later", header.Get("X-First"))
+			require.Equal(t, "lower", header.Get("X-Second"))
+			require.Equal(t, "lower", header.Get("X-Third"))
+		}
+	})
+
 	t.Run("defaults", func(t *testing.T) {
 		t.Parallel()
 

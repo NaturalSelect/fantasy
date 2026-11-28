@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -186,6 +187,30 @@ func TestDecide_ResponseBodyLimits(t *testing.T) {
 				require.NotNil(t, response)
 			}
 		})
+	}
+}
+
+func TestDecide_RedactsURLPassword(t *testing.T) {
+	t.Parallel()
+	_, server := newTestProvider(t, respond(http.StatusUnauthorized, "unauthorized"))
+	base, err := url.Parse(server.url)
+	require.NoError(t, err)
+	base.User = url.UserPassword("user", "secret-password")
+	p, err := New(WithBaseURL(base.String()))
+	require.NoError(t, err)
+	model, err := p.(fantasy.DecisionModelProvider).DecisionModel(t.Context(), "")
+	require.NoError(t, err)
+	pe := decideProviderErr(t, model, noulCall())
+	require.NotContains(t, pe.URL, "secret-password")
+	require.Contains(t, pe.URL, base.Host+decisionPath)
+}
+
+func TestInvalidBaseURLRedaction(t *testing.T) {
+	t.Parallel()
+	for _, base := range []string{"ftp://user:secret-password@host", "https://user:secret-password@%xx"} {
+		_, err := New(WithBaseURL(base))
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "secret-password")
 	}
 }
 

@@ -145,6 +145,25 @@ func TestDecisionCall_Validate(t *testing.T) {
 			wantErr: "at least one question is required",
 		},
 		{
+			name:    "invalid UTF-8 question name",
+			mutate:  func(c *DecisionCall) { c.Questions["\xff"] = NoulQuestion{} },
+			wantErr: "valid UTF-8",
+		},
+		{
+			name: "invalid UTF-8 option name",
+			mutate: func(c *DecisionCall) {
+				c.Questions["x"] = ChoiceQuestion{Options: []ChoiceOption{{Name: "\xff"}}}
+			},
+			wantErr: "valid UTF-8",
+		},
+		{
+			name: "invalid UTF-8 level label",
+			mutate: func(c *DecisionCall) {
+				c.Questions["x"] = ScoreQuestion{Levels: []ScoreLevel{{Label: "\xff"}}}
+			},
+			wantErr: "valid UTF-8",
+		},
+		{
 			name:    "empty question name",
 			mutate:  func(c *DecisionCall) { c.Questions[""] = NoulQuestion{} },
 			wantErr: "question names must not be empty",

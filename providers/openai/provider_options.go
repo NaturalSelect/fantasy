@@ -210,10 +210,10 @@ type ImageProviderOptions struct {
 	Background        *string `json:"background"`
 	OutputFormat      *string `json:"output_format"`
 	OutputCompression *int64  `json:"output_compression"`
-	// Moderation and Style only apply when generating without reference images.
-	Moderation *string `json:"moderation"`
-	Style      *string `json:"style"`
-	User       *string `json:"user"`
+	Moderation        *string `json:"moderation"`
+	// NOTE: style only applies when generating without reference images.
+	Style *string `json:"style"`
+	User  *string `json:"user"`
 }
 
 // Options implements the ProviderOptions interface.
@@ -263,11 +263,18 @@ func (o EmbeddingProviderOptions) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON implements custom JSON unmarshaling with type info for EmbeddingProviderOptions.
 func (o *EmbeddingProviderOptions) UnmarshalJSON(data []byte) error {
 	type plain EmbeddingProviderOptions
-	var p plain
+	// NOTE: the registry passes the inner payload; standalone JSON includes the envelope.
+	var p struct {
+		plain
+		Data *plain `json:"data"`
+	}
 	if err := fantasy.UnmarshalProviderType(data, &p); err != nil {
 		return err
 	}
-	*o = EmbeddingProviderOptions(p)
+	if p.Data != nil {
+		p.plain = *p.Data
+	}
+	*o = EmbeddingProviderOptions(p.plain)
 	return nil
 }
 

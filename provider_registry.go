@@ -1,8 +1,11 @@
 package fantasy
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"reflect"
 	"sync"
 )
 
@@ -43,9 +46,12 @@ func unmarshalProviderData(data []byte) (ProviderOptionsData, error) {
 }
 
 // unmarshalProviderDataMap is a helper for unmarshaling maps of provider data.
-func unmarshalProviderDataMap(data map[string]json.RawMessage) (map[string]ProviderOptionsData, error) {
+func unmarshalProviderDataMap(data map[string]json.RawMessage, skipNull bool) (map[string]ProviderOptionsData, error) {
 	result := make(map[string]ProviderOptionsData)
 	for provider, rawData := range data {
+		if skipNull && string(bytes.TrimSpace(rawData)) == "null" {
+			continue
+		}
 		providerData, err := unmarshalProviderData(rawData)
 		if err != nil {
 			return nil, fmt.Errorf("failed to unmarshal provider data for %s: %w", provider, err)
@@ -57,12 +63,40 @@ func unmarshalProviderDataMap(data map[string]json.RawMessage) (map[string]Provi
 
 // UnmarshalProviderOptions unmarshals a map of provider options by type.
 func UnmarshalProviderOptions(data map[string]json.RawMessage) (ProviderOptions, error) {
-	return unmarshalProviderDataMap(data)
+	return unmarshalProviderDataMap(data, true)
+}
+
+func (opts ProviderOptions) MarshalJSON() ([]byte, error) {
+	entries := maps.Clone(map[string]ProviderOptionsData(opts))
+	maps.DeleteFunc(entries, func(_ string, entry ProviderOptionsData) bool {
+		v := reflect.ValueOf(entry)
+		switch v.Kind() {
+		case reflect.Invalid:
+			return true
+		case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+			return v.IsNil()
+		default:
+			return false
+		}
+	})
+	return json.Marshal(entries)
+}
+
+func (opts *ProviderOptions) UnmarshalJSON(data []byte) error {
+	var raw rawProviderData
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	decoded, err := raw.options()
+	if err == nil {
+		*opts = decoded
+	}
+	return err
 }
 
 // UnmarshalProviderMetadata unmarshals a map of provider metadata by type.
 func UnmarshalProviderMetadata(data map[string]json.RawMessage) (ProviderMetadata, error) {
-	return unmarshalProviderDataMap(data)
+	return unmarshalProviderDataMap(data, false)
 }
 
 // MarshalProviderType marshals provider data with a type wrapper using generics.

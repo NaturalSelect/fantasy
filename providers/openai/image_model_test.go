@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"charm.land/fantasy"
@@ -252,6 +253,10 @@ func TestImageModel_Generate_InvalidCalls(t *testing.T) {
 	}{
 		{"zero n", fantasy.ImageCall{N: new(int64(0))}},
 		{"negative n", fantasy.ImageCall{N: new(int64(-1))}},
+		{"n above ten", fantasy.ImageCall{N: new(int64(11))}},
+		{"too many GPT image inputs", fantasy.ImageCall{Files: slices.Repeat([]fantasy.FilePart{file}, 17)}},
+		{"cannot detect reference type", fantasy.ImageCall{Files: []fantasy.FilePart{{Data: []byte("not an image")}}}},
+		{"cannot detect mask type", fantasy.ImageCall{Files: []fantasy.FilePart{file}, Mask: &fantasy.FilePart{Data: []byte("not an image")}}},
 		{"empty reference file", fantasy.ImageCall{Files: []fantasy.FilePart{file, {}}}},
 		{"mask without file", fantasy.ImageCall{Mask: &file}},
 		{"empty mask", fantasy.ImageCall{Files: []fantasy.FilePart{file}, Mask: &fantasy.FilePart{}}},
@@ -268,6 +273,17 @@ func TestImageModel_Generate_InvalidCalls(t *testing.T) {
 	}
 }
 
+func TestImageModel_DallE3Count(t *testing.T) {
+	p, request := newImageTestProvider(t, imageResponse([]byte("image")))
+	model, err := p.ImageModel(t.Context(), "dall-e-3")
+	require.NoError(t, err)
+	_, err = model.Generate(t.Context(), fantasy.ImageCall{Prompt: "cat", N: new(int64(2))})
+	var argErr *fantasy.Error
+	require.ErrorAs(t, err, &argErr)
+	require.Equal(t, "invalid argument", argErr.Title)
+	require.Empty(t, request.path)
+}
+
 func TestImageModel_Generate_ResponseData(t *testing.T) {
 	t.Parallel()
 	call := fantasy.ImageCall{Prompt: "a cat"}
@@ -278,6 +294,20 @@ func TestImageModel_Generate_ResponseData(t *testing.T) {
 		require.ErrorAs(t, err, &apiErr)
 		require.Equal(t, "invalid response", apiErr.Title)
 		require.Nil(t, response)
+	})
+	t.Run("only empty base64", func(t *testing.T) {
+		model, _ := newImageTestModel(t, json.RawMessage(`{"data":[{"b64_json":"\r\n"}]}`))
+		_, err := model.Generate(t.Context(), call)
+		require.ErrorContains(t, err, "no image generated")
+	})
+	t.Run("mixed empty base64 and data", func(t *testing.T) {
+		model, _ := newImageTestModel(t, json.RawMessage(`{"data":[{"b64_json":"\r\n"},{"b64_json":"Y2F0"}]}`))
+		response, err := model.Generate(t.Context(), call)
+		require.NoError(t, err)
+		require.Len(t, response.Images, 1)
+		require.Equal(t, []byte("cat"), response.Images[0].Data)
+		require.Len(t, response.Warnings, 1)
+		require.Contains(t, response.Warnings[0].Message, "empty")
 	})
 	t.Run("URL only", func(t *testing.T) {
 		model, _ := newImageTestModel(t, json.RawMessage(`{"data":[{"url":"https://example.invalid/image"}]}`))
@@ -294,7 +324,7 @@ func TestImageModel_Generate_ResponseData(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, response.Images, 1)
 		require.Equal(t, []byte("cat"), response.Images[0].Data)
-		require.Len(t, response.Warnings, 1)
+		require.Len(t, response.Warnings, 2)
 		require.Equal(t, fantasy.CallWarningTypeOther, response.Warnings[0].Type)
 		require.Contains(t, response.Warnings[0].Message, "URL-only images skipped: 2")
 	})
@@ -344,6 +374,23 @@ func TestImageModel_Generate_Edit(t *testing.T) {
 		require.Equal(t, []byte("mask-bytes"), readFormFile(t, form.File["mask"][0]))
 	})
 
+	for _, mt := range []string{"", "image/png; x=1"} {
+		t.Run("upload media type "+mt, func(t *testing.T) {
+			model, request := newImageTestModel(t, imageResponse([]byte("edited")))
+			file := fantasy.FilePart{MediaType: mt, Data: []byte("\x89PNG\r\n\x1a\n")}
+			_, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "hat", Files: []fantasy.FilePart{file}, Mask: &file})
+			require.NoError(t, err)
+			form := request.multipartForm(t)
+			for _, key := range []string{"image", "mask"} {
+				require.Len(t, form.File[key], 1)
+				require.Equal(t, "image.png", form.File[key][0].Filename)
+				mediaType, _, err := mime.ParseMediaType(form.File[key][0].Header.Get("Content-Type"))
+				require.NoError(t, err)
+				require.Equal(t, "image/png", mediaType)
+			}
+		})
+	}
+
 	t.Run("should edit with several reference images", func(t *testing.T) {
 		t.Parallel()
 
@@ -388,8 +435,9 @@ func TestImageModel_Generate_Edit(t *testing.T) {
 		for _, warning := range response.Warnings {
 			settings = append(settings, warning.Setting)
 		}
-		require.ElementsMatch(t, []string{"moderation", "style"}, settings)
 		form := request.multipartForm(t)
+		require.Equal(t, []string{"low"}, form.Value["moderation"])
+		require.ElementsMatch(t, []string{"style"}, settings)
 		for _, setting := range settings {
 			require.NotContains(t, form.Value, setting)
 			require.NotContains(t, form.File, setting)

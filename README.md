@@ -64,11 +64,12 @@ fmt.Println(result.Response.Content.Text())
 
 Yeah! Fantasy is designed to support a wide variety of providers and models under a single API. While many providers such as Microsoft Azure, Amazon Bedrock, and OpenRouter have dedicated packages in Fantasy, many others work just fine with `openaicompat`, the generic OpenAI-compatible layer. That said, if you find a provider that’s not compatible and needs special treatment, please let us know in an issue (or open a PR).
 
+For image generation and editing, decision models, or embeddings, type-assert a `fantasy.Provider` to `fantasy.ImageModelProvider`, `fantasy.DecisionModelProvider`, or `fantasy.EmbeddingModelProvider`, respectively. OpenAI supports images and embeddings, [Google](providers/google/README.md) supports all three, and [TypeSafe](providers/typesafe/README.md) supports decisions. OpenAI-derived providers like [Azure](providers/azure/README.md) inherit the image and embedding interfaces, but calls only work if the backend serves the corresponding endpoint. OpenRouter does not offer images through Fantasy.
+
 ## Work in Progress
 
 We built Fantasy to power [Crush](https://github.com/charmbracelet/crush), a hot coding agent for glamourously invincible development. Given that, Fantasy does not yet support things like:
 
-- Image models
 - Audio models
 - PDF uploads
 

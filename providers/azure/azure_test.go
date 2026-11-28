@@ -3,8 +3,21 @@ package azure
 import (
 	"testing"
 
+	"charm.land/fantasy"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestNewRequiresEndpoint(t *testing.T) {
+	for _, opts := range [][]Option{nil, {WithBaseURL("")}, {WithBaseURL("  ")}} {
+		p, err := New(opts...)
+		var argErr *fantasy.Error
+		require.ErrorAs(t, err, &argErr)
+		require.Equal(t, "invalid argument", argErr.Title)
+		require.Contains(t, argErr.Message, "WithBaseURL")
+		require.Nil(t, p)
+	}
+}
 
 func TestParseAzureURL(t *testing.T) {
 	tests := []struct {

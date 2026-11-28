@@ -196,8 +196,7 @@ func NewImageProviderOptions(opts *ImageProviderOptions) fantasy.ProviderOptions
 	return fantasy.ProviderOptions{Name: opts}
 }
 
-// Task types for EmbeddingProviderOptions.TaskType. Only gemini-embedding-001
-// takes them.
+// Task types for EmbeddingProviderOptions.TaskType.
 const (
 	TaskTypeRetrievalQuery     = "RETRIEVAL_QUERY"
 	TaskTypeRetrievalDocument  = "RETRIEVAL_DOCUMENT"
@@ -213,9 +212,8 @@ const (
 // NOTE: The Vertex :predict route ignores DocumentOCR and AudioTrackExtraction;
 // the response includes a warning for each of these options when set.
 type EmbeddingProviderOptions struct {
-	// TaskType is what the vectors are used for, see the TaskType constants.
-	// It only applies to gemini-embedding-001. gemini-embedding-2 rejects it,
-	// so put the task in the text instead, e.g. as a "task: search result | query: " prefix.
+	// NOTE: TaskType and Title are forwarded as is; the service may ignore or
+	// reject them for models that do not support them.
 	TaskType *string `json:"task_type"`
 	// Title describes the text. It only has an effect with the
 	// RETRIEVAL_DOCUMENT task type.
@@ -241,11 +239,18 @@ func (o EmbeddingProviderOptions) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON implements custom JSON unmarshaling with type info for EmbeddingProviderOptions.
 func (o *EmbeddingProviderOptions) UnmarshalJSON(data []byte) error {
 	type plain EmbeddingProviderOptions
-	var p plain
+	// NOTE: The registry passes the inner payload, while json.Marshal emits the envelope.
+	var p struct {
+		plain
+		Data *plain `json:"data"`
+	}
 	if err := fantasy.UnmarshalProviderType(data, &p); err != nil {
 		return err
 	}
-	*o = EmbeddingProviderOptions(p)
+	if p.Data != nil {
+		p.plain = *p.Data
+	}
+	*o = EmbeddingProviderOptions(p.plain)
 	return nil
 }
 

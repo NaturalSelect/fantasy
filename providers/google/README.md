@@ -5,7 +5,13 @@ This document describes how to get an API keys for Google Gemini and Vertex.
 ## Gemini
 
 Simply navigate to [this page](https://aistudio.google.com/apikey) in the
-Google AI Studio and create a new API key.
+Google AI Studio and create a new API key. For local tests or replay,
+`WithSkipAuth(true)` substitutes a dummy Gemini key instead of using your
+configured key or one from the environment. Explicit custom headers still apply.
+
+Decisions are available only on the Gemini Developer API and always use
+`/v1beta/decisions`, even when `GOOGLE_GENAI_API_VERSION` selects another
+version. Other Gemini requests use `v1beta` unless that variable is set.
 
 ## Vertex
 
@@ -101,7 +107,7 @@ an unsupported combination comes back as an error from the service.
 |---|---|---|
 | Inputs | text, images, audio, video, PDF | text only |
 | Several parts in one input | one vector for the whole input | not applicable |
-| Task type | rejected, write the task into the text | supported |
+| Task type | write the task into the text | supported |
 | Dimensions | 128 to 3072, shortened vectors are normalized | 128 to 3072, shortened vectors are not normalized |
 
 An input with several parts is how you embed an image together with a caption:
@@ -113,8 +119,9 @@ input := fantasy.EmbeddingInput{Parts: []fantasy.MessagePart{
 }}
 ```
 
-`gemini-embedding-001` takes a task type through the provider options. The title
-only has an effect with `TaskTypeRetrievalDocument`.
+The provider forwards `TaskType` and `Title` as is. The service may ignore or
+reject them for models that do not support them. For `gemini-embedding-001`,
+the title only has an effect with `TaskTypeRetrievalDocument`.
 
 ```go
 call := fantasy.EmbeddingCall{
@@ -136,5 +143,5 @@ call := fantasy.EmbeddingCall{
   This route uses only the text of the first part of each input. The response
   warns about ignored later parts and about either option above if set.
 - A warning identifies each input the service reports as truncated. On
-  `:predict`, usage is empty unless statistics are available for every input.
+  `:predict`, usage is empty unless every input has a positive token count.
 - Models whose final name segment contains `maas` embed one input per request.

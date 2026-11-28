@@ -2,6 +2,7 @@ package fantasy
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 )
 
@@ -64,6 +65,28 @@ type ImageResponse struct {
 
 	// for provider specific response metadata, the key is the provider id
 	ProviderMetadata ProviderMetadata `json:"provider_metadata"`
+}
+
+func (r *ImageResponse) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Images           []FileContent   `json:"images"`
+		Usage            Usage           `json:"usage"`
+		Warnings         rawWarnings     `json:"warnings"`
+		ProviderMetadata rawProviderData `json:"provider_metadata"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	warnings, err := wire.Warnings.decode()
+	if err != nil {
+		return err
+	}
+	metadata, err := wire.ProviderMetadata.metadata()
+	if err != nil {
+		return err
+	}
+	*r = ImageResponse{Images: wire.Images, Usage: wire.Usage, Warnings: warnings, ProviderMetadata: metadata}
+	return nil
 }
 
 // ImageModel represents a model that can generate images.

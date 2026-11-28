@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -119,7 +120,9 @@ func WithName(name string) Option {
 // WithHeaders sets the headers for the Google provider.
 func WithHeaders(headers map[string]string) Option {
 	return func(o *options) {
-		maps.Copy(o.headers, headers)
+		for _, key := range slices.Sorted(maps.Keys(headers)) {
+			o.headers[http.CanonicalHeaderKey(key)] = headers[key]
+		}
 	}
 }
 
@@ -192,11 +195,13 @@ func (a *provider) newClientForBackend(ctx context.Context, backend genai.Backen
 		Project:    a.options.project,
 		Location:   a.options.location,
 	}
+	cc.HTTPClient.Transport = errorResponseTransport{base: cc.HTTPClient.Transport}
 	if a.options.skipAuth {
-		cc.Credentials = &auth.Credentials{TokenProvider: dummyTokenProvider{}}
-	} else if a.options.backend == genai.BackendVertexAI {
-		if err := cc.UseDefaultCredentials(); err != nil {
-			return nil, err
+		if backend == genai.BackendGeminiAPI {
+			// NOTE: Gemini requires a nonempty key and would inherit a real one from the environment.
+			cc.APIKey = "dummy-api-key"
+		} else {
+			cc.Credentials = &auth.Credentials{TokenProvider: dummyTokenProvider{}}
 		}
 	}
 
@@ -211,11 +216,25 @@ func (a *provider) newClientForBackend(ctx context.Context, backend genai.Backen
 		BaseURL: a.options.baseURL,
 		Headers: headers,
 	}
-	if cc.Backend == genai.BackendGeminiAPI {
-		// NOTE: genai v1.78.0 changed the default to v1, but the Decisions API only exists on v1beta.
+	if backend == genai.BackendGeminiAPI && os.Getenv("GOOGLE_GENAI_API_VERSION") == "" {
+		// NOTE: genai v1.78.0 moved its default to v1. Keep v1beta unless the environment picks a version, because recorded Gemini traffic and Decisions use it.
 		cc.HTTPOptions.APIVersion = "v1beta"
 	}
-	return genai.NewClient(ctx, cc)
+	client, err := genai.NewClient(ctx, cc)
+	if err != nil {
+		// NOTE: SDK validation errors append the entire configuration, including keys and headers.
+		if reason, _, ok := strings.Cut(err.Error(), ". ClientConfig:"); ok {
+			return nil, &fantasy.Error{Title: "invalid argument", Message: reason}
+		}
+		return nil, err
+	}
+	// NOTE: genai resolves express mode and custom base URLs, but skips ADC for our HTTP client.
+	if backend == genai.BackendVertexAI && cc.Credentials == nil && cc.APIKey == "" && (cc.Project != "" || cc.Location != "") {
+		if err := cc.UseDefaultCredentials(); err != nil {
+			return nil, err
+		}
+	}
+	return client, nil
 }
 
 // LanguageModel implements fantasy.Provider.

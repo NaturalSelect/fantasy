@@ -21,7 +21,12 @@ var (
 // survives a JSON round trip. Question types must have a globally unique ID.
 // This should only be called during package initialization (init functions).
 func RegisterQuestionType(questionType QuestionType, decode QuestionDecoder) {
-	questionDecoders.Store(questionType, decode)
+	if decode == nil {
+		panic(fmt.Sprintf("nil decoder for question type %q", questionType))
+	}
+	if _, loaded := questionDecoders.LoadOrStore(questionType, decode); loaded {
+		panic(fmt.Sprintf("question type %q is already registered", questionType))
+	}
 }
 
 // RegisterAnswerType registers the decoder of an answer type that a provider
@@ -29,7 +34,12 @@ func RegisterQuestionType(questionType QuestionType, decode QuestionDecoder) {
 // survives a JSON round trip. Answer types share the IDs of their questions.
 // This should only be called during package initialization (init functions).
 func RegisterAnswerType(questionType QuestionType, decode AnswerDecoder) {
-	answerDecoders.Store(questionType, decode)
+	if decode == nil {
+		panic(fmt.Sprintf("nil decoder for answer type %q", questionType))
+	}
+	if _, loaded := answerDecoders.LoadOrStore(questionType, decode); loaded {
+		panic(fmt.Sprintf("answer type %q is already registered", questionType))
+	}
 }
 
 func decodeQuestion(questionType QuestionType, data []byte) (Question, error) {

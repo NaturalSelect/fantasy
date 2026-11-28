@@ -19,20 +19,25 @@ func toProviderErr(err error) error {
 	if apiErr, ok := errors.AsType[*apierrors.APIError](err); ok {
 		return toInteractionsProviderErr(err, apiErr)
 	}
+	return errorResponse{}.toProviderErr(err)
+}
 
+func (r errorResponse) toProviderErr(err error) error {
 	apiErr, ok := errors.AsType[genai.APIError](err)
 	if !ok {
 		// Wrap transient transport failures so `.IsRetryable()` works.
 		return fantasy.WrapTransportError(err)
 	}
 
+	status := cmp.Or(r.statusCode, apiErr.Code)
 	providerErr := &fantasy.ProviderError{
-		Message:      apiErr.Message,
-		Title:        cmp.Or(fantasy.ErrorTitleForStatusCode(apiErr.Code), "provider request failed"),
-		Cause:        err,
-		StatusCode:   apiErr.Code,
-		ResponseBody: []byte(apiErr.Message),
-		ErrorType:    apiErr.Status,
+		Message:         apiErr.Message,
+		Title:           cmp.Or(fantasy.ErrorTitleForStatusCode(status), "provider request failed"),
+		Cause:           err,
+		StatusCode:      status,
+		ResponseHeaders: r.headers,
+		ResponseBody:    []byte(apiErr.Message),
+		ErrorType:       apiErr.Status,
 	}
 
 	parseContextTooLargeError(apiErr.Message, providerErr)

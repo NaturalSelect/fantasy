@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -126,14 +127,30 @@ func answerAll(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "invalid choice criteria", http.StatusBadRequest)
 				return
 			}
+			probabilities := make(map[string]int, len(options))
+			var winner string
 			for option := range options {
-				answers[name] = map[string]any{"type": "choice", "choice": option, "probabilities": map[string]int{option: 1}}
-				break
+				if winner == "" {
+					winner = option
+				}
+				probabilities[option] = 0
 			}
+			probabilities[winner] = 1
+			answers[name] = map[string]any{"type": "choice", "choice": winner, "confidence": 1, "probabilities": probabilities}
 		case "score":
-			answers[name] = map[string]any{"type": "score", "score": 0, "probabilities": map[string]int{"0": 1}}
+			var levels []string
+			if err := json.Unmarshal(question.Criteria, &levels); err != nil || len(levels) == 0 {
+				http.Error(w, "invalid score criteria", http.StatusBadRequest)
+				return
+			}
+			probabilities := make(map[string]int, len(levels))
+			for i := range levels {
+				probabilities[strconv.Itoa(i)] = 0
+			}
+			probabilities["0"] = 1
+			answers[name] = map[string]any{"type": "score", "score": 0, "confidence": 1, "probabilities": probabilities}
 		case "box":
-			answers[name] = map[string]any{"type": "box", "box": map[string]any{"top": 0, "bottom": 1, "left": 0, "right": 1}}
+			answers[name] = map[string]any{"type": "box", "confidence": nil, "box": map[string]any{"top": 0, "bottom": 1, "left": 0, "right": 1}}
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")

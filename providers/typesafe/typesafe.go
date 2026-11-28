@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 
 	"charm.land/fantasy"
 )
@@ -95,7 +96,9 @@ func WithName(name string) Option {
 // WithHeaders sets the headers for the TypeSafe provider.
 func WithHeaders(headers map[string]string) Option {
 	return func(o *options) {
-		maps.Copy(o.headers, headers)
+		for _, key := range slices.Sorted(maps.Keys(headers)) {
+			o.headers[http.CanonicalHeaderKey(key)] = headers[key]
+		}
 	}
 }
 

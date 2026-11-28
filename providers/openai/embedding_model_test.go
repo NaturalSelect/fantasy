@@ -258,6 +258,15 @@ func TestEmbeddingModel_Embed(t *testing.T) {
 	})
 }
 
+func TestEmbeddingModel_IgnoredDimensions(t *testing.T) {
+	model, _ := newEmbeddingTestModel(t, embeddingResponse("", embeddingItem{0, []float64{1, 2}}))
+	response, err := model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs("a"), Dimensions: new(int64(1))})
+	require.NoError(t, err)
+	require.Equal(t, [][]float32{{1, 2}}, response.Embeddings)
+	require.Len(t, response.Warnings, 1)
+	require.Equal(t, "dimensions", response.Warnings[0].Setting)
+}
+
 func TestEmbeddingModel_EmptyModelID(t *testing.T) {
 	t.Parallel()
 	p, _ := newEmbeddingTestProvider(t, http.StatusOK, nil)
@@ -404,6 +413,12 @@ func TestEmbeddingModel_Embed_InvalidResponses(t *testing.T) {
 			response: json.RawMessage(`{"data":[{"index":{},"embedding":[2]},{"embedding":[1]}]}`),
 			message:  "invalid index",
 		},
+		{"null coordinate", json.RawMessage(`{"data":[{"embedding":[null]},{"embedding":[1]}]}`), "embedding 0"},
+		{"boolean coordinate", json.RawMessage(`{"data":[{"embedding":[true]},{"embedding":[1]}]}`), "embedding 0"},
+		{"quoted coordinate", json.RawMessage(`{"data":[{"embedding":["1"]},{"embedding":[1]}]}`), "embedding 0"},
+		{"fractional index", json.RawMessage(`{"data":[{"index":0.5,"embedding":[1]},{"index":1,"embedding":[2]}]}`), "invalid index"},
+		{"boolean index", json.RawMessage(`{"data":[{"index":false,"embedding":[1]},{"index":1,"embedding":[2]}]}`), "invalid index"},
+		{"unequal widths", json.RawMessage(`{"data":[{"embedding":[1]},{"embedding":[2,3]}]}`), "width"},
 		{
 			name:     "vector value overflows float32",
 			response: embeddingResponse("", embeddingItem{0, []float64{1}}, embeddingItem{1, []float64{0, 1e40}}),
@@ -593,6 +608,15 @@ func TestEmbeddingModel_Embed_RequestOverrides(t *testing.T) {
 
 func TestEmbeddingProviderOptions_JSON(t *testing.T) {
 	t.Parallel()
+
+	t.Run("direct round trip", func(t *testing.T) {
+		opts := EmbeddingProviderOptions{User: new("user-1")}
+		data, err := json.Marshal(opts)
+		require.NoError(t, err)
+		var got EmbeddingProviderOptions
+		require.NoError(t, json.Unmarshal(data, &got))
+		require.Equal(t, opts, got)
+	})
 
 	t.Run("round trip through the registry", func(t *testing.T) {
 		t.Parallel()

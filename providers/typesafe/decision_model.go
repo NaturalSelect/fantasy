@@ -2,15 +2,19 @@ package typesafe
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
+	"encoding/binary"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -52,6 +56,9 @@ func (m *decisionModel) Provider() string {
 // Decide implements fantasy.DecisionModel. It sends one request, without
 // retries, and returns BoxAnswer next to the answers of the core question types.
 func (m *decisionModel) Decide(ctx context.Context, call fantasy.DecisionCall) (*fantasy.DecisionResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := call.Validate(); err != nil {
 		return nil, err
 	}
@@ -73,6 +80,9 @@ func (m *decisionModel) Decide(ctx context.Context, call fantasy.DecisionCall) (
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	httpResponse, err := m.options.client.Do(httpRequest)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -88,7 +98,7 @@ func (m *decisionModel) Decide(ctx context.Context, call fantasy.DecisionCall) (
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		providerErr := toProviderErr(httpResponse, responseBody, httpRequest.URL.String())
+		providerErr := toProviderErr(httpResponse, responseBody, httpRequest.URL.Redacted())
 		if !hasImages {
 			providerErr.RequestBody = body
 		}
@@ -104,7 +114,7 @@ func (m *decisionModel) Decide(ctx context.Context, call fantasy.DecisionCall) (
 	if err != nil {
 		return nil, transportError(err)
 	}
-	return toDecisionResponse(call.Questions, responseBody, httpResponse.Header.Get(requestIDHeader))
+	return toDecisionResponse(call.Questions, responseBody, m.modelID, httpResponse.Header.Get(requestIDHeader))
 }
 
 func decisionProviderOptions(call fantasy.DecisionCall) (*DecisionProviderOptions, error) {
@@ -139,8 +149,8 @@ func (m *decisionModel) newHTTPRequest(ctx context.Context, call fantasy.Decisio
 		request.Header.Set("User-Agent", ua)
 	}
 	if headers, ok := httpheaders.CallHeaders(call.Headers); ok {
-		for key, value := range headers {
-			request.Header.Set(key, value)
+		for _, key := range slices.Sorted(maps.Keys(headers)) {
+			request.Header.Set(key, headers[key])
 		}
 	}
 
@@ -177,7 +187,7 @@ type wireAsset struct {
 
 type wireQuestion struct {
 	Type         fantasy.QuestionType `json:"type"`
-	Instructions string               `json:"instructions,omitempty"`
+	Instructions *string              `json:"instructions,omitempty"`
 	Criteria     any                  `json:"criteria,omitempty"`
 }
 
@@ -218,43 +228,72 @@ func (c choiceCriteria) MarshalJSON() ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+var imageReference = regexp.MustCompile(`image_[0-9a-f]{16}`)
+
 func (m *decisionModel) buildRequest(call fantasy.DecisionCall) (wireRequest, error) {
-	state, assets, err := buildState(call.Input)
-	if err != nil {
-		return wireRequest{}, err
+	segments := make([]string, len(call.Input))
+	var images []int
+	for i, part := range call.Input {
+		if text, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok {
+			segments[i] = text.Text
+		} else {
+			images = append(images, i)
+		}
 	}
 	questions := make(map[string]wireQuestion, len(call.Questions))
 	for _, name := range slices.Sorted(maps.Keys(call.Questions)) {
-		question, err := buildQuestion(name, call.Questions[name], len(assets) > 0)
+		question, err := buildQuestion(name, call.Questions[name], len(images) > 0)
 		if err != nil {
 			return wireRequest{}, err
 		}
 		questions[name] = question
 	}
-	return wireRequest{Model: m.modelID, State: state, Questions: questions, Assets: assets}, nil
+	request := wireRequest{Model: m.modelID, Questions: questions}
+	if len(images) != 0 {
+		// NOTE: References use unescaped ASCII, so encoded questions cover all names and rendered text.
+		encoded, err := json.Marshal(questions)
+		if err != nil {
+			return wireRequest{}, &fantasy.Error{Title: "invalid argument", Message: "encode questions: " + err.Error(), Cause: err}
+		}
+		reserved := map[string]bool{}
+		reserve := func(text string) {
+			for _, ref := range imageReference.FindAllString(text, -1) {
+				reserved[ref] = true
+			}
+		}
+		reserve(string(encoded))
+		reserve(m.modelID)
+		for _, text := range segments {
+			reserve(text)
+		}
+		request.Assets = make(map[string]wireAsset)
+		for _, i := range images {
+			file, _ := fantasy.AsMessagePart[fantasy.FilePart](call.Input[i])
+			format, ok := imageFormat(file.MediaType)
+			if !ok {
+				return wireRequest{}, invalidArgumentf("image type %q is not supported, use image/png or image/jpeg", file.MediaType)
+			}
+			ref := assetReference(file.Data, reserved, request.Assets)
+			request.Assets[ref] = wireAsset{Type: "image", Format: format, Data: file.Data}
+			segments[i] = ref
+		}
+	}
+	request.State = strings.Join(segments, "\n\n")
+	return request, nil
 }
 
-// buildState joins the input into one state string. Each image is replaced by
-// a reference to its asset, which TypeSafe resolves in the state.
-func buildState(input []fantasy.MessagePart) (string, map[string]wireAsset, error) {
-	segments := make([]string, 0, len(input))
-	assets := map[string]wireAsset{}
-	for _, part := range input {
-		if text, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok {
-			segments = append(segments, text.Text)
+func assetReference(data []byte, reserved map[string]bool, assets map[string]wireAsset) string {
+	sum := sha256.Sum256(data)
+	for id := binary.BigEndian.Uint64(sum[:]); ; id++ {
+		// NOTE: Fixed-width keys prevent one asset reference from matching inside another.
+		ref := fmt.Sprintf("image_%016x", id)
+		if reserved[ref] {
 			continue
 		}
-		file, _ := fantasy.AsMessagePart[fantasy.FilePart](part)
-		format, ok := imageFormat(file.MediaType)
-		if !ok {
-			return "", nil, invalidArgumentf("image type %q is not supported, use image/png or image/jpeg", file.MediaType)
+		if existing, ok := assets[ref]; !ok || bytes.Equal(existing.Data, data) {
+			return ref
 		}
-		sum := sha256.Sum256(file.Data)
-		ref := "image_" + hex.EncodeToString(sum[:])[:16]
-		assets[ref] = wireAsset{Type: "image", Format: format, Data: file.Data}
-		segments = append(segments, ref)
 	}
-	return strings.Join(segments, "\n\n"), assets, nil
 }
 
 func imageFormat(mediaType string) (string, bool) {
@@ -288,7 +327,7 @@ func buildQuestion(name string, question fantasy.Question, hasImages bool) (wire
 
 func noulQuestion(name string, q fantasy.NoulQuestion) (wireQuestion, error) {
 	var r textRenderer
-	question := wireQuestion{Type: fantasy.QuestionTypeNoul, Instructions: r.text(q.Instructions)}
+	question := wireQuestion{Type: fantasy.QuestionTypeNoul, Instructions: r.instructions(q.Instructions)}
 	criteria := noulCriteria{True: r.text(q.TrueDescription), False: r.text(q.FalseDescription)}
 	if r.err != nil {
 		return wireQuestion{}, invalidQuestion(name, r.err)
@@ -311,7 +350,7 @@ func choiceQuestion(name string, q fantasy.ChoiceQuestion) (wireQuestion, error)
 			criteria[i].description = &description
 		}
 	}
-	question := wireQuestion{Type: fantasy.QuestionTypeChoice, Instructions: r.text(q.Instructions), Criteria: criteria}
+	question := wireQuestion{Type: fantasy.QuestionTypeChoice, Instructions: r.instructions(q.Instructions), Criteria: criteria}
 	if r.err != nil {
 		return wireQuestion{}, invalidQuestion(name, r.err)
 	}
@@ -327,7 +366,7 @@ func scoreQuestion(name string, q fantasy.ScoreQuestion) (wireQuestion, error) {
 	for i, level := range q.Levels {
 		criteria[i] = r.level(level)
 	}
-	question := wireQuestion{Type: fantasy.QuestionTypeScore, Instructions: r.text(q.Instructions), Criteria: criteria}
+	question := wireQuestion{Type: fantasy.QuestionTypeScore, Instructions: r.instructions(q.Instructions), Criteria: criteria}
 	if r.err != nil {
 		return wireQuestion{}, invalidQuestion(name, r.err)
 	}
@@ -335,12 +374,11 @@ func scoreQuestion(name string, q fantasy.ScoreQuestion) (wireQuestion, error) {
 }
 
 func boxQuestion(name string, q BoxQuestion) (wireQuestion, error) {
-	var r textRenderer
-	question := wireQuestion{Type: QuestionTypeBox, Instructions: r.text(q.Instructions)}
-	if r.err != nil {
-		return wireQuestion{}, invalidQuestion(name, r.err)
+	instructions, err := q.instructions()
+	if err != nil {
+		return wireQuestion{}, invalidQuestion(name, err)
 	}
-	return question, nil
+	return wireQuestion{Type: QuestionTypeBox, Instructions: instructions}, nil
 }
 
 // textRenderer renders texts and keeps the first error, so that a question
@@ -355,6 +393,14 @@ func (r *textRenderer) text(t fantasy.Text) string {
 		r.err = err
 	}
 	return s
+}
+
+func (r *textRenderer) instructions(t fantasy.Text) *string {
+	text := r.text(t)
+	if text == "" {
+		return nil
+	}
+	return &text
 }
 
 func (r *textRenderer) level(level fantasy.ScoreLevel) string {
@@ -388,8 +434,18 @@ type wireAnswer struct {
 	Score         *float64             `json:"score"`
 	Noul          *float64             `json:"noul"`
 	Box           *wireBox             `json:"box"`
-	Confidence    *float64             `json:"confidence"`
+	Confidence    wireConfidence       `json:"confidence"`
 	Probabilities wireProbabilities    `json:"probabilities"`
+}
+
+type wireConfidence struct {
+	value   *float64
+	present bool
+}
+
+func (c *wireConfidence) UnmarshalJSON(data []byte) error {
+	c.present = true
+	return jsonv2.Unmarshal(data, &c.value)
 }
 
 type wireBox struct {
@@ -406,33 +462,12 @@ func inRange(v *float64, max float64) bool {
 type wireProbabilities map[string]float64
 
 func (p *wireProbabilities) UnmarshalJSON(data []byte) error {
-	// NOTE: Decoding straight into a map would silently discard duplicate levels.
-	dec := json.NewDecoder(bytes.NewReader(data))
-	start, err := dec.Token()
-	if err != nil {
+	var raw map[string]*float64
+	if err := jsonv2.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	if start == nil {
-		*p = nil
-		return nil
-	}
-	if start != json.Delim('{') {
-		return errors.New("expected an object of probabilities")
-	}
-	values := wireProbabilities{}
-	for dec.More() {
-		token, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		key := token.(string)
-		if _, exists := values[key]; exists {
-			return fmt.Errorf("duplicate probability key %q", key)
-		}
-		var value *float64
-		if err := dec.Decode(&value); err != nil {
-			return err
-		}
+	values := make(wireProbabilities, len(raw))
+	for key, value := range raw {
 		if !inRange(value, 1) {
 			return fmt.Errorf("probability for %q must be a number in [0, 1]", key)
 		}
@@ -442,9 +477,9 @@ func (p *wireProbabilities) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func toDecisionResponse(questions map[string]fantasy.Question, body []byte, requestID string) (*fantasy.DecisionResponse, error) {
+func toDecisionResponse(questions map[string]fantasy.Question, body []byte, modelID, requestID string) (*fantasy.DecisionResponse, error) {
 	var wire wireResponse
-	if err := json.Unmarshal(body, &wire); err != nil {
+	if err := jsonv2.Unmarshal(body, &wire); err != nil {
 		return nil, &fantasy.Error{Title: "invalid response", Message: "decode response: " + err.Error(), Cause: err}
 	}
 
@@ -461,13 +496,17 @@ func toDecisionResponse(questions map[string]fantasy.Question, body []byte, requ
 		answers[name] = answer
 	}
 
+	input, output := wire.Usage.InputTokens, wire.Usage.OutputTokens
+	if input < 0 || output < 0 || input > math.MaxInt64-output {
+		return nil, invalidResponsef("usage token counts must be nonnegative and their total must fit in int64")
+	}
 	response := &fantasy.DecisionResponse{
-		Model:   wire.Model,
+		Model:   cmp.Or(wire.Model, modelID),
 		Answers: answers,
 		Usage: fantasy.Usage{
-			InputTokens:  wire.Usage.InputTokens,
-			OutputTokens: wire.Usage.OutputTokens,
-			TotalTokens:  wire.Usage.InputTokens + wire.Usage.OutputTokens,
+			InputTokens:  input,
+			OutputTokens: output,
+			TotalTokens:  input + output,
 		},
 	}
 	if requestID != "" {
@@ -478,7 +517,7 @@ func toDecisionResponse(questions map[string]fantasy.Question, body []byte, requ
 
 func toAnswer(name string, question fantasy.Question, raw json.RawMessage) (fantasy.Answer, error) {
 	var wire wireAnswer
-	if err := json.Unmarshal(raw, &wire); err != nil {
+	if err := jsonv2.Unmarshal(raw, &wire); err != nil {
 		return nil, &fantasy.Error{Title: "invalid response", Message: fmt.Sprintf("answer %q: %v", name, err), Cause: err}
 	}
 	if want := question.GetType(); wire.Type != want {
@@ -510,7 +549,13 @@ func toAnswer(name string, question fantasy.Question, raw json.RawMessage) (fant
 				return nil, invalidResponsef("answer %q has probability for unknown choice %q", name, key)
 			}
 		}
-		return fantasy.ChoiceAnswer{Choice: *wire.Choice, Probabilities: wire.Probabilities, Confidence: wire.Confidence}, nil
+		if len(wire.Probabilities) != len(options) {
+			return nil, invalidResponsef("answer %q must have a probability for every option", name)
+		}
+		if !inRange(wire.Confidence.value, 1) {
+			return nil, invalidResponsef("answer %q must have confidence in [0, 1]", name)
+		}
+		return fantasy.ChoiceAnswer{Choice: *wire.Choice, Probabilities: wire.Probabilities, Confidence: wire.Confidence.value}, nil
 	case fantasy.ScoreQuestion:
 		if wire.Score == nil {
 			return nil, invalidResponsef("answer %q has no score", name)
@@ -526,11 +571,17 @@ func toAnswer(name string, question fantasy.Question, raw json.RawMessage) (fant
 			}
 			probabilities[level] = probability
 		}
+		if len(probabilities) != len(q.Levels) {
+			return nil, invalidResponsef("answer %q must have a probability for every level", name)
+		}
+		if !inRange(wire.Confidence.value, 1) {
+			return nil, invalidResponsef("answer %q must have confidence in [0, 1]", name)
+		}
 		legend := make(map[int]string, len(q.Levels))
 		for i, level := range q.Levels {
 			legend[i] = level.Label
 		}
-		return fantasy.ScoreAnswer{Score: *wire.Score, Probabilities: probabilities, Legend: legend, Confidence: wire.Confidence}, nil
+		return fantasy.ScoreAnswer{Score: *wire.Score, Probabilities: probabilities, Legend: legend, Confidence: wire.Confidence.value}, nil
 	case BoxQuestion:
 		if wire.Box == nil {
 			return nil, invalidResponsef("answer %q has no box", name)
@@ -539,9 +590,15 @@ func toAnswer(name string, question fantasy.Question, raw json.RawMessage) (fant
 		if !inRange(box.Top, 1) || !inRange(box.Bottom, 1) || !inRange(box.Left, 1) || !inRange(box.Right, 1) {
 			return nil, invalidResponsef("answer %q must have four box edges in [0, 1]", name)
 		}
+		if *box.Left >= *box.Right || *box.Top >= *box.Bottom {
+			return nil, invalidResponsef("answer %q must have left < right and top < bottom", name)
+		}
+		if !wire.Confidence.present || (wire.Confidence.value != nil && !inRange(wire.Confidence.value, 1)) {
+			return nil, invalidResponsef("answer %q must have null confidence or a number in [0, 1]", name)
+		}
 		return BoxAnswer{
 			Top: *box.Top, Bottom: *box.Bottom, Left: *box.Left, Right: *box.Right,
-			Confidence: wire.Confidence,
+			Confidence: wire.Confidence.value,
 		}, nil
 	default:
 		return nil, &fantasy.Error{Title: "unsupported", Message: fmt.Sprintf("question %q: %T is not supported by typesafe", name, question)}

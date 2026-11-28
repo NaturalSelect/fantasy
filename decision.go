@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // Text is descriptive text sent to a decision model, such as instructions or
@@ -170,6 +171,9 @@ func (c DecisionCall) Validate() error {
 		if name == "" {
 			return invalidArgument("question names must not be empty")
 		}
+		if !utf8.ValidString(name) {
+			return invalidArgument("question name %q must be valid UTF-8", name)
+		}
 		if err := validateQuestion(c.Questions[name]); err != nil {
 			return invalidArgument("question %q: %v", name, err)
 		}
@@ -229,6 +233,9 @@ func validateChoiceQuestion(q ChoiceQuestion) error {
 		if option.Name == "" {
 			return fmt.Errorf("option %d has no name", i)
 		}
+		if !utf8.ValidString(option.Name) {
+			return fmt.Errorf("option %d name must be valid UTF-8", i)
+		}
 		if _, dup := seen[option.Name]; dup {
 			return fmt.Errorf("option name %q is used more than once", option.Name)
 		}
@@ -250,6 +257,9 @@ func validateScoreQuestion(q ScoreQuestion) error {
 	for i, level := range q.Levels {
 		if level.Label == "" {
 			return fmt.Errorf("level %d has no label", i)
+		}
+		if !utf8.ValidString(level.Label) {
+			return fmt.Errorf("level %d label must be valid UTF-8", i)
 		}
 		if err := validateTexts(level.Description); err != nil {
 			return fmt.Errorf("level %d: %w", i, err)

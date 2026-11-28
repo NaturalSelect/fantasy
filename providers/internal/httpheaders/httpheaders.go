@@ -3,7 +3,9 @@ package httpheaders
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -21,44 +23,34 @@ func DefaultUserAgent(version string) string {
 //
 // Also note that the input map is never mutated.
 func ResolveHeaders(headers map[string]string, explicitUA, defaultUA string) map[string]string {
-	out := make(map[string]string, len(headers)+1)
-	var uaKeys []string
-
-	for k, v := range headers {
-		out[k] = v
-		if strings.EqualFold(k, "User-Agent") {
-			uaKeys = append(uaKeys, k)
-		}
-	}
-
-	switch {
-	case explicitUA != "":
-		for _, k := range uaKeys {
-			delete(out, k)
-		}
+	out := canonicalHeaders(headers)
+	if explicitUA != "" {
 		out["User-Agent"] = explicitUA
-	case len(uaKeys) > 0:
-		val := out[uaKeys[0]]
-		for _, k := range uaKeys {
-			delete(out, k)
-		}
-		out["User-Agent"] = val
-	default:
+	} else if _, ok := out["User-Agent"]; !ok {
 		out["User-Agent"] = defaultUA
 	}
 
 	return out
 }
 
+func canonicalHeaders(headers map[string]string) map[string]string {
+	out := make(map[string]string, len(headers))
+	// NOTE: When spellings canonicalize to the same header, the lexicographically last original key wins.
+	for _, k := range slices.Sorted(maps.Keys(headers)) {
+		out[http.CanonicalHeaderKey(k)] = headers[k]
+	}
+	return out
+}
+
 // ResponseHeaders flattens response headers into a map that keeps the last
-// value of each header under its original and its lowercase key. The lowercase
+// value of each header under its canonical and its lowercase key. The lowercase
 // key is what the retry logic reads.
 func ResponseHeaders(in http.Header) map[string]string {
 	out := make(map[string]string, len(in)*2)
-	for k, v := range in {
-		if l := len(v); l > 0 {
-			out[k] = v[l-1]
-			out[strings.ToLower(k)] = v[l-1]
+	for _, k := range slices.Sorted(maps.Keys(in)) {
+		if v := in[k]; len(v) > 0 {
+			out[http.CanonicalHeaderKey(k)] = v[len(v)-1]
+			out[strings.ToLower(k)] = v[len(v)-1]
 		}
 	}
 	return out
@@ -79,7 +71,7 @@ func CallUserAgent(callUA string) (string, bool) {
 // headers should be used as-is.
 func CallHeaders(headers map[string]string) (map[string]string, bool) {
 	if len(headers) > 0 {
-		return headers, true
+		return canonicalHeaders(headers), true
 	}
 	return nil, false
 }

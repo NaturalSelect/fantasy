@@ -5,8 +5,26 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
 )
+
+func TestIsRetryable_HeaderOverride(t *testing.T) {
+	t.Parallel()
+
+	err := &ProviderError{StatusCode: 503}
+	require.True(t, err.IsRetryable())
+	err.ResponseHeaders = map[string]string{"x-should-retry": "invalid"}
+	require.True(t, err.IsRetryable())
+	err.ResponseHeaders["x-should-retry"] = "false"
+	require.False(t, err.IsRetryable())
+	err.TransientError = true
+	require.False(t, err.IsRetryable())
+	err.TransientError = false
+	err.StatusCode = 400
+	err.ResponseHeaders["x-should-retry"] = "true"
+	require.True(t, err.IsRetryable())
+}
 
 func TestIsTransportError(t *testing.T) {
 	t.Parallel()

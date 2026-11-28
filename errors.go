@@ -85,12 +85,15 @@ func (m *ProviderError) Unwrap() error {
 }
 
 // IsRetryable reports whether the error should be retried.
-// It returns true if the error is flagged as transient, if the underlying
-// cause is io.ErrUnexpectedEOF, if the "x-should-retry" response header
-// evaluates to true, if the HTTP status code indicates a retryable
+// An explicit "x-should-retry" response header overrides the other checks.
+// Otherwise it returns true if the error is flagged as transient, if the
+// cause is io.ErrUnexpectedEOF, if the HTTP status code indicates a retryable
 // condition (408, 409, 429, or any 5xx), or if the cause is a transient
 // HTTP/2 transport error.
 func (m *ProviderError) IsRetryable() bool {
+	if retry, ok := m.shouldRetryHeader(); ok {
+		return retry
+	}
 	if m.TransientError {
 		return true
 	}
@@ -102,26 +105,20 @@ func (m *ProviderError) IsRetryable() bool {
 	if IsTransportError(m.Cause) {
 		return true
 	}
-	if m.shouldRetryHeader() {
-		return true
-	}
 	return m.StatusCode == http.StatusRequestTimeout ||
 		m.StatusCode == http.StatusConflict ||
 		m.StatusCode == http.StatusTooManyRequests ||
 		m.StatusCode >= http.StatusInternalServerError
 }
 
-func (m *ProviderError) shouldRetryHeader() bool {
-	if m.ResponseHeaders == nil {
-		return false
-	}
+func (m *ProviderError) shouldRetryHeader() (bool, bool) {
 	for k, v := range m.ResponseHeaders {
 		if strings.EqualFold(k, "x-should-retry") {
-			b, _ := strconv.ParseBool(v)
-			return b
+			b, err := strconv.ParseBool(v)
+			return b, err == nil
 		}
 	}
-	return false
+	return false, false
 }
 
 // IsContextTooLarge checks if the error is due to the context exceeding the model's limit.

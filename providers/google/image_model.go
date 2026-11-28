@@ -107,7 +107,7 @@ func (m *imageModel) generateWithImagen(ctx context.Context, call fantasy.ImageC
 		return nil, &fantasy.Error{Title: "unsupported model", Message: "imagen models need the Vertex AI backend (google.WithVertex); use a gemini image model with an API key"}
 	}
 	if len(call.Files) > 0 {
-		return nil, &fantasy.Error{Title: "invalid argument", Message: "imagen models do not accept reference images; use a gemini image model"}
+		return nil, &fantasy.Error{Title: "invalid argument", Message: "this adapter does not support editing with Imagen models; use a Gemini image model"}
 	}
 
 	var warnings []fantasy.CallWarning
@@ -122,12 +122,15 @@ func (m *imageModel) generateWithImagen(ctx context.Context, call fantasy.ImageC
 		IncludeRAIReason: true,
 	}
 	if call.N != nil {
-		if *call.N > math.MaxInt32 {
-			return nil, &fantasy.Error{Title: "invalid argument", Message: "n must fit in a signed 32-bit integer"}
+		if *call.N > 4 {
+			return nil, &fantasy.Error{Title: "invalid argument", Message: "Imagen n must be between 1 and 4"}
 		}
 		config.NumberOfImages = int32(*call.N)
 	}
 	if call.Seed != nil {
+		if *call.Seed < 0 {
+			return nil, &fantasy.Error{Title: "invalid argument", Message: "Imagen seed must be non-negative"}
+		}
 		config.Seed = new(int32(*call.Seed))
 		// NOTE: Imagen requires watermarking off for a seed. The SDK omits a false AddWatermark.
 		config.HTTPOptions = &genai.HTTPOptions{
@@ -153,9 +156,10 @@ func (m *imageModel) generateWithImagen(ctx context.Context, call fantasy.ImageC
 		config.SafetyFilterLevel = genai.SafetyFilterLevel(*opts.SafetyFilterLevel)
 	}
 
+	ctx, errorResponse := captureErrorResponse(ctx)
 	response, err := m.client.Models.GenerateImages(ctx, m.modelID, call.Prompt, config)
 	if err != nil {
-		return nil, toProviderErr(err)
+		return nil, errorResponse.toProviderErr(err)
 	}
 
 	return imagenImageResponse(response, config.NumberOfImages, warnings)
@@ -171,23 +175,23 @@ func imagenImageResponse(response *genai.GenerateImagesResponse, requested int32
 		if generated == nil {
 			return nil, &fantasy.Error{Title: "invalid response", Message: "null generated image"}
 		}
-		if generated.Image == nil || len(generated.Image.ImageBytes) == 0 {
-			message := "an image contained no data"
-			if generated.RAIFilteredReason != "" {
-				reasons = append(reasons, generated.RAIFilteredReason)
-				message = "an image was filtered: " + generated.RAIFilteredReason
+		message := "an image contained no data"
+		if img := generated.Image; img != nil && len(img.ImageBytes) > 0 {
+			file, err := imageFile(img.ImageBytes, img.MIMEType)
+			if err == nil {
+				images = append(images, file)
+				continue
 			}
-			warnings = append(warnings, fantasy.CallWarning{Type: fantasy.CallWarningTypeOther, Message: message})
-			continue
+			message = err.Error()
 		}
-		images = append(images, generatedImageFile(generated.Image.ImageBytes, generated.Image.MIMEType))
+		if generated.RAIFilteredReason != "" {
+			message = "an image was filtered: " + generated.RAIFilteredReason
+		}
+		reasons = append(reasons, message)
+		warnings = append(warnings, fantasy.CallWarning{Type: fantasy.CallWarningTypeOther, Message: message})
 	}
 	if len(images) == 0 {
-		message := "the response contained no image data"
-		if len(reasons) > 0 {
-			message += ": " + strings.Join(reasons, "; ")
-		}
-		return nil, &fantasy.Error{Title: "no image generated", Message: message}
+		return nil, noImageError(reasons)
 	}
 	if len(response.GeneratedImages) < int(requested) {
 		warnings = append(warnings, fantasy.CallWarning{
@@ -199,11 +203,22 @@ func imagenImageResponse(response *genai.GenerateImagesResponse, requested int32
 	return &fantasy.ImageResponse{Images: images, Warnings: warnings}, nil
 }
 
-func generatedImageFile(data []byte, mediaType string) fantasy.FileContent {
+func noImageError(reasons []string) error {
+	message := "the response contained no image data"
+	if len(reasons) > 0 {
+		message += ": " + strings.Join(reasons, "; ")
+	}
+	return &fantasy.Error{Title: "no image generated", Message: message}
+}
+
+func imageFile(data []byte, mediaType string) (fantasy.FileContent, error) {
 	if mediaType == "" {
 		mediaType = http.DetectContentType(data)
 	}
-	return fantasy.FileContent{MediaType: mediaType, Data: data}
+	if !strings.HasPrefix(strings.ToLower(mediaType), "image/") {
+		return fantasy.FileContent{}, fmt.Errorf("expected an image media type, got %q", mediaType)
+	}
+	return fantasy.FileContent{MediaType: mediaType, Data: data}, nil
 }
 
 func (m *imageModel) generateWithGemini(ctx context.Context, call fantasy.ImageCall, opts *ImageProviderOptions) (*fantasy.ImageResponse, error) {
@@ -231,7 +246,11 @@ func (m *imageModel) generateWithGemini(ctx context.Context, call fantasy.ImageC
 	}
 
 	parts := make([]*genai.Part, 0, len(call.Files)+1)
-	for _, file := range call.Files {
+	for i, ref := range call.Files {
+		file, err := imageFile(ref.Data, ref.MediaType)
+		if err != nil {
+			return nil, &fantasy.Error{Title: "invalid argument", Message: fmt.Sprintf("file %d: %s", i, err)}
+		}
 		parts = append(parts, &genai.Part{InlineData: &genai.Blob{Data: file.Data, MIMEType: file.MediaType}})
 	}
 	parts = append(parts, &genai.Part{Text: call.Prompt})
@@ -255,9 +274,10 @@ func (m *imageModel) generateWithGemini(ctx context.Context, call fantasy.ImageC
 		config.Seed = new(int32(*call.Seed))
 	}
 
+	ctx, errorResponse := captureErrorResponse(ctx)
 	response, err := m.client.Models.GenerateContent(ctx, m.modelID, contents, config)
 	if err != nil {
-		return nil, toProviderErr(err)
+		return nil, errorResponse.toProviderErr(err)
 	}
 
 	if response == nil {
@@ -265,10 +285,14 @@ func (m *imageModel) generateWithGemini(ctx context.Context, call fantasy.ImageC
 	}
 	var images []fantasy.FileContent
 	var text strings.Builder
+	var reasons []string
 	for _, candidate := range response.Candidates {
 		// NOTE: The Developer API converter turns null into an empty candidate. A filtered candidate can lack content but has a finish reason.
-		if candidate == nil || (candidate.Content == nil && candidate.FinishReason == "") {
+		if candidate == nil || (candidate.Content == nil && candidate.FinishReason == "" && candidate.FinishMessage == "") {
 			return nil, &fantasy.Error{Title: "invalid response", Message: "missing image candidate"}
+		}
+		if reason := strings.TrimSpace(string(candidate.FinishReason) + " " + candidate.FinishMessage); reason != "" {
+			reasons = append(reasons, reason)
 		}
 		if candidate.Content == nil {
 			continue
@@ -281,18 +305,28 @@ func (m *imageModel) generateWithGemini(ctx context.Context, call fantasy.ImageC
 			case part.Thought:
 				// NOTE: Thought parts can carry draft images that are not the result.
 			case part.InlineData != nil && len(part.InlineData.Data) > 0:
-				images = append(images, generatedImageFile(part.InlineData.Data, part.InlineData.MIMEType))
+				file, err := imageFile(part.InlineData.Data, part.InlineData.MIMEType)
+				if err != nil {
+					reasons = append(reasons, err.Error())
+					warnings = append(warnings, fantasy.CallWarning{Type: fantasy.CallWarningTypeOther, Message: err.Error()})
+					continue
+				}
+				images = append(images, file)
 			case part.Text != "":
 				text.WriteString(part.Text)
 			}
 		}
 	}
 	if len(images) == 0 {
-		message := "the response contained no image data"
-		if text.Len() > 0 {
-			message += ": " + text.String()
+		if feedback := response.PromptFeedback; feedback != nil {
+			if reason := strings.TrimSpace(string(feedback.BlockReason) + " " + feedback.BlockReasonMessage); reason != "" {
+				reasons = append(reasons, reason)
+			}
 		}
-		return nil, &fantasy.Error{Title: "no image generated", Message: message}
+		if text.Len() > 0 {
+			reasons = append(reasons, text.String())
+		}
+		return nil, noImageError(reasons)
 	}
 
 	imageResponse := &fantasy.ImageResponse{Images: images, Warnings: warnings}

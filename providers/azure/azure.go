@@ -45,11 +45,14 @@ func New(opts ...Option) (fantasy.Provider, error) {
 	for _, opt := range opts {
 		opt(&o)
 	}
+	if strings.TrimSpace(o.baseURL) == "" {
+		return nil, &fantasy.Error{Title: "invalid argument", Message: "an Azure endpoint is required; set it with azure.WithBaseURL"}
+	}
 	return openai.New(
 		append(
 			o.openaiOptions,
 			openai.WithName(Name),
-			openai.WithBaseURL(o.baseURL),
+			openai.WithBaseURL(parseAzureURL(o.baseURL)),
 			openai.WithSDKOptions(
 				option.WithHeaderDel("Authorization"),
 				option.WithHeader("Api-Key", o.apiKey),
@@ -61,7 +64,7 @@ func New(opts ...Option) (fantasy.Provider, error) {
 // WithBaseURL sets the base URL for the Azure provider.
 func WithBaseURL(baseURL string) Option {
 	return func(o *options) {
-		o.baseURL = parseAzureURL(baseURL)
+		o.baseURL = baseURL
 	}
 }
 

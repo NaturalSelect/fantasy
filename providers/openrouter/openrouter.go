@@ -9,6 +9,12 @@ import (
 	"github.com/charmbracelet/openai-go/option"
 )
 
+// NOTE: OpenRouter serves OpenAI-compatible embeddings, but uses a different image API.
+type provider struct {
+	fantasy.Provider
+	fantasy.EmbeddingModelProvider
+}
+
 type options struct {
 	openaiOptions        []openai.Option
 	languageModelOptions []openai.LanguageModelOption
@@ -58,7 +64,11 @@ func New(opts ...Option) (fantasy.Provider, error) {
 		openai.WithLanguageModelOptions(providerOptions.languageModelOptions...),
 		openai.WithObjectMode(objectMode),
 	)
-	return openai.New(providerOptions.openaiOptions...)
+	p, err := openai.New(providerOptions.openaiOptions...)
+	if err != nil {
+		return nil, err
+	}
+	return provider{p, p.(fantasy.EmbeddingModelProvider)}, nil
 }
 
 // WithAPIKey sets the API key for the OpenRouter provider.

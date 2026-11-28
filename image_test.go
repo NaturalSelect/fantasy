@@ -6,6 +6,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestImageJSON(t *testing.T) {
+	t.Parallel()
+
+	opts := ProviderOptions{"test": new(roundTripProviderData("option"))}
+	file := FilePart{Filename: "cat.png", MediaType: "image/png", Data: []byte{1}, ProviderOptions: opts}
+	t.Run("files and mask", func(t *testing.T) {
+		call := ImageCall{Files: []FilePart{file}, Mask: &file}
+		require.Equal(t, call, roundTripJSON(t, call))
+	})
+	t.Run("call", func(t *testing.T) {
+		call := ImageCall{Prompt: "a hat", Files: []FilePart{file}, Mask: &file, N: new(int64(2)), ProviderOptions: opts}
+		require.Equal(t, call, roundTripJSON(t, call))
+	})
+	t.Run("response", func(t *testing.T) {
+		metadata := ProviderMetadata{"test": new(roundTripProviderData("metadata"))}
+		response := ImageResponse{
+			Images:           []FileContent{{MediaType: "image/png", Data: []byte{2}, ProviderMetadata: metadata}},
+			Warnings:         []CallWarning{{Message: "note", Tool: FunctionTool{Name: "tool"}}},
+			Usage:            Usage{InputTokens: 2},
+			ProviderMetadata: metadata,
+		}
+		require.Equal(t, response, roundTripJSON(t, response))
+	})
+}
+
 func TestImageCall_Validate(t *testing.T) {
 	t.Parallel()
 

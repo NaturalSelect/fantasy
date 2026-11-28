@@ -7,11 +7,73 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"charm.land/fantasy"
+	"github.com/charmbracelet/openai-go"
 	"github.com/charmbracelet/openai-go/packages/ssestream"
+	"github.com/stretchr/testify/require"
 )
+
+func TestToProviderErr_RequestDump(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limit"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	headers := map[string]string{
+		"Proxy-Authorization": "proxy-secret",
+		"Api-Key":             "azure-secret",
+		"X-Api-Key":           "x-key-secret",
+		"Cookie":              "session=cookie-secret",
+	}
+	p, err := New(WithAPIKey("bearer-secret"), WithHeaders(headers), WithBaseURL(srv.URL))
+	require.NoError(t, err)
+	model, err := p.(fantasy.EmbeddingModelProvider).EmbeddingModel(t.Context(), "embed")
+	require.NoError(t, err)
+	t.Run("headers", func(t *testing.T) {
+		_, err := model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs("text")})
+		var providerErr *fantasy.ProviderError
+		require.ErrorAs(t, err, &providerErr)
+		dump := string(providerErr.RequestBody)
+		require.Contains(t, dump, "/embeddings")
+		require.NotContains(t, dump, "bearer-secret")
+		var sdkErr *openai.Error
+		require.ErrorAs(t, err, &sdkErr)
+		for key, secret := range headers {
+			require.NotContains(t, dump, secret)
+			require.Equal(t, secret, sdkErr.Request.Header.Get(key))
+		}
+	})
+	t.Run("size", func(t *testing.T) {
+		_, err := model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs(strings.Repeat("a", 1<<17))})
+		var providerErr *fantasy.ProviderError
+		require.ErrorAs(t, err, &providerErr)
+		require.LessOrEqual(t, len(providerErr.RequestBody), 64<<10)
+		require.Contains(t, string(providerErr.RequestBody), "[truncated]")
+	})
+	for name, headers := range map[string]map[string]string{
+		"multipart":                              nil,
+		"multipart with overridden content type": {"Content-Type": "application/json"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			model, err := p.(fantasy.ImageModelProvider).ImageModel(t.Context(), "gpt-image-1")
+			require.NoError(t, err)
+			_, err = model.Generate(t.Context(), fantasy.ImageCall{
+				Prompt:  "edit",
+				Files:   []fantasy.FilePart{{Data: []byte("private image bytes"), MediaType: "image/png"}},
+				Headers: headers,
+			})
+			var providerErr *fantasy.ProviderError
+			require.ErrorAs(t, err, &providerErr)
+			require.Contains(t, string(providerErr.RequestBody), "/images/edits")
+			require.NotContains(t, string(providerErr.RequestBody), "private image bytes")
+		})
+	}
+}
 
 func TestToProviderErr_WrapsUnexpectedEOF(t *testing.T) {
 	t.Parallel()

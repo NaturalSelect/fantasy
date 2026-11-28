@@ -113,7 +113,6 @@ func TestDecide_Answers(t *testing.T) {
 			want       *float64
 		}{
 			{name: "null", confidence: `"confidence": null`, want: nil},
-			{name: "missing", confidence: `"unrelated": 1`, want: nil},
 			{name: "number", confidence: `"confidence": 0.4`, want: new(0.4)},
 		}
 		for _, tt := range tests {
@@ -141,6 +140,7 @@ func TestDecide_Answers(t *testing.T) {
 			usage string
 			want  fantasy.Usage
 		}{
+			{name: "max total", usage: `"usage":{"input_tokens":9223372036854775806,"output_tokens":1}`, want: fantasy.Usage{InputTokens: 9223372036854775806, OutputTokens: 1, TotalTokens: 9223372036854775807}},
 			{name: "both counts", usage: `"usage":{"input_tokens":120,"output_tokens":12}`, want: fantasy.Usage{InputTokens: 120, OutputTokens: 12, TotalTokens: 132}},
 			{name: "usage missing", usage: `"other":1`, want: fantasy.Usage{}},
 			{name: "usage null", usage: `"usage":null`, want: fantasy.Usage{}},
@@ -180,11 +180,14 @@ func TestDecide_Answers(t *testing.T) {
 	t.Run("extra answers are ignored", func(t *testing.T) {
 		t.Parallel()
 
-		model, _ := newTestModel(t, respond(http.StatusOK,
-			`{"model":"m","answers":{"q":{"type":"noul","noul":0.1},"unasked":{"type":"noul","noul":0.9}}}`))
+		provider, _ := newTestProvider(t, respond(http.StatusOK,
+			`{"answers":{"q":{"type":"noul","noul":0.1},"unasked":{"type":"unknown"}}}`))
+		model, err := provider.DecisionModel(t.Context(), "requested-alias")
+		require.NoError(t, err)
 		response, err := model.Decide(t.Context(), noulCall())
 		require.NoError(t, err)
 		require.Equal(t, map[string]fantasy.Answer{"q": fantasy.NoulAnswer{Probability: 0.1}}, response.Answers)
+		require.Equal(t, model.Model(), response.Model)
 	})
 }
 
@@ -194,7 +197,7 @@ func TestBoxEdges(t *testing.T) {
 	for _, edge := range []string{"top", "bottom", "left", "right"} {
 		for name, value := range map[string]string{"missing": "", "null": "null", "negative": "-0.1", "above one": "1.1", "overflow": "1e1000"} {
 			t.Run(edge+"/"+name, func(t *testing.T) {
-				edges := map[string]json.RawMessage{"top": []byte("1"), "bottom": []byte("0"), "left": []byte("1"), "right": []byte("0")}
+				edges := map[string]json.RawMessage{"top": []byte("0"), "bottom": []byte("1"), "left": []byte("0"), "right": []byte("1")}
 				if value == "" {
 					delete(edges, edge)
 				} else {
@@ -202,13 +205,25 @@ func TestBoxEdges(t *testing.T) {
 				}
 				box, err := json.Marshal(edges)
 				require.NoError(t, err)
-				requireInvalidAnswer(t, BoxQuestion{}, `{"type":"box","box":`+string(box)+`}`)
+				requireInvalidAnswer(t, BoxQuestion{}, `{"type":"box","confidence":null,"box":`+string(box)+`}`)
 			})
 		}
 	}
-	answer, err := toAnswer("q", BoxQuestion{}, []byte(`{"type":"box","box":{"top":1,"bottom":0,"left":1,"right":0}}`))
-	require.NoError(t, err)
-	require.Equal(t, BoxAnswer{Top: 1, Left: 1}, answer)
+	for name, box := range map[string]string{
+		"inverted vertically":   `{"top":1,"bottom":0,"left":0,"right":1}`,
+		"inverted horizontally": `{"top":0,"bottom":1,"left":1,"right":0}`,
+		"zero height":           `{"top":0,"bottom":0,"left":0,"right":1}`,
+		"zero width":            `{"top":0,"bottom":1,"left":1,"right":1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireInvalidAnswer(t, BoxQuestion{}, `{"type":"box","confidence":null,"box":`+box+`}`)
+		})
+	}
+	for name, field := range map[string]string{"missing": "", "negative": `,"confidence":-0.1`, "above one": `,"confidence":2`} {
+		t.Run("confidence/"+name, func(t *testing.T) {
+			requireInvalidAnswer(t, BoxQuestion{}, `{"type":"box","box":{"top":0,"bottom":1,"left":0,"right":1}`+field+`}`)
+		})
+	}
 }
 
 func requireInvalidAnswer(t *testing.T, q fantasy.Question, answer string) {
@@ -229,8 +244,18 @@ func TestAnswerMatchesQuestion(t *testing.T) {
 		question fantasy.Question
 		answer   string
 	}{
-		{"unknown winner", choice, `{"type":"choice","choice":"other","probabilities":{"a":1}}`},
-		{"unknown option", choice, `{"type":"choice","choice":"a","probabilities":{"other":1}}`},
+		{"choice missing confidence", choice, `{"type":"choice","choice":"a","probabilities":{"a":1,"b":0}}`},
+		{"choice confidence null", choice, `{"type":"choice","choice":"a","confidence":null,"probabilities":{"a":1,"b":0}}`},
+		{"choice confidence above one", choice, `{"type":"choice","choice":"a","confidence":2,"probabilities":{"a":1,"b":0}}`},
+		{"choice missing probabilities", choice, `{"type":"choice","choice":"a","confidence":1}`},
+		{"choice missing option", choice, `{"type":"choice","choice":"a","confidence":1,"probabilities":{"a":1}}`},
+		{"duplicate choice probability", choice, `{"type":"choice","choice":"a","confidence":1,"probabilities":{"a":1,"a":1,"b":0}}`},
+		{"score missing confidence", score, `{"type":"score","score":0,"probabilities":{"0":1,"1":0}}`},
+		{"score negative confidence", score, `{"type":"score","score":0,"confidence":-1,"probabilities":{"0":1,"1":0}}`},
+		{"score null probabilities", score, `{"type":"score","score":0,"confidence":1,"probabilities":null}`},
+		{"score missing level", score, `{"type":"score","score":0,"confidence":1,"probabilities":{"0":1}}`},
+		{"unknown winner", choice, `{"type":"choice","choice":"other","confidence":1,"probabilities":{"a":1,"b":0}}`},
+		{"unknown option", choice, `{"type":"choice","choice":"a","confidence":1,"probabilities":{"a":1,"other":0}}`},
 		{"null choice probability", choice, `{"type":"choice","choice":"a","probabilities":{"b":null}}`},
 		{"choice probability above one", choice, `{"type":"choice","choice":"a","probabilities":{"b":1.1}}`},
 		{"choice probability overflow", choice, `{"type":"choice","choice":"a","probabilities":{"b":1e1000}}`},
@@ -241,20 +266,20 @@ func TestAnswerMatchesQuestion(t *testing.T) {
 		{"above highest score", score, `{"type":"score","score":1.1}`},
 		{"negative level", score, `{"type":"score","score":0,"probabilities":{"-1":0}}`},
 		{"level not requested", score, `{"type":"score","score":0,"probabilities":{"2":0}}`},
-		{"level alias", score, `{"type":"score","score":0,"probabilities":{"01":1,"1":0}}`},
+		{"level alias", score, `{"type":"score","score":0,"confidence":1,"probabilities":{"01":1,"1":0}}`},
 		{"unpaired level alias", score, `{"type":"score","score":0,"probabilities":{"+1":1}}`},
-		{"duplicate level", score, `{"type":"score","score":0,"probabilities":{"1":1,"1":0}}`},
+		{"duplicate level", score, `{"type":"score","score":0,"confidence":1,"probabilities":{"0":1,"1":1,"1":0}}`},
 		{"null score probability", score, `{"type":"score","score":0,"probabilities":{"0":null}}`},
 		{"negative score probability", score, `{"type":"score","score":0,"probabilities":{"0":-0.1}}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) { requireInvalidAnswer(t, tt.question, tt.answer) })
 	}
-	got, err := toAnswer("q", choice, []byte(`{"type":"choice","choice":"a","probabilities":{"a":0.8,"b":0.1}}`))
+	got, err := toAnswer("q", choice, []byte(`{"type":"choice","choice":"a","confidence":0.8,"probabilities":{"a":0.8,"b":0.1}}`))
 	require.NoError(t, err)
-	require.Equal(t, fantasy.ChoiceAnswer{Choice: "a", Probabilities: map[string]float64{"a": 0.8, "b": 0.1}}, got)
-	got, err = toAnswer("q", score, []byte(`{"type":"score","score":0.5,"probabilities":{"0":1,"1":1}}`))
+	require.Equal(t, fantasy.ChoiceAnswer{Choice: "a", Confidence: new(0.8), Probabilities: map[string]float64{"a": 0.8, "b": 0.1}}, got)
+	got, err = toAnswer("q", score, []byte(`{"type":"score","score":0.5,"confidence":0,"probabilities":{"0":1,"1":1}}`))
 	require.NoError(t, err)
-	require.Equal(t, fantasy.ScoreAnswer{Score: 0.5, Probabilities: map[int]float64{0: 1, 1: 1}, Legend: map[int]string{0: "low", 1: "high"}}, got)
+	require.Equal(t, fantasy.ScoreAnswer{Score: 0.5, Confidence: new(0.0), Probabilities: map[int]float64{0: 1, 1: 1}, Legend: map[int]string{0: "low", 1: "high"}}, got)
 }
 
 func TestDecide_InvalidResponse(t *testing.T) {
@@ -266,6 +291,11 @@ func TestDecide_InvalidResponse(t *testing.T) {
 		body string
 		want string
 	}{
+		{name: "duplicate answer", call: noulCall(), body: `{"answers":{"q":{"type":"noul","noul":0},"\u0071":{"type":"noul","noul":1}}}`, want: "duplicate"},
+		{name: "duplicate answer field", call: noulCall(), body: `{"answers":{"q":{"type":"noul","noul":0,"noul":1}}}`, want: "duplicate"},
+		{name: "usage overflow", call: noulCall(), body: `{"answers":{"q":{"type":"noul","noul":1}},"usage":{"input_tokens":9223372036854775807,"output_tokens":1}}`, want: "usage"},
+		{name: "negative input usage", call: noulCall(), body: `{"answers":{"q":{"type":"noul","noul":1}},"usage":{"input_tokens":-1}}`, want: "usage"},
+		{name: "negative output usage", call: noulCall(), body: `{"answers":{"q":{"type":"noul","noul":1}},"usage":{"output_tokens":-1}}`, want: "usage"},
 		{name: "missing answer", call: noulCall(), body: `{"model":"m","answers":{}}`, want: `no answer for question "q"`},
 		{name: "answers missing", call: noulCall(), body: `{"model":"m"}`, want: `no answer for question "q"`},
 		{name: "null answer", call: noulCall(), body: `{"model":"m","answers":{"q":null}}`, want: `has type ""`},

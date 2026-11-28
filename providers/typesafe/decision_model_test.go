@@ -1,8 +1,15 @@
 package typesafe
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/json"
+	"image"
+	"image/png"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 
 	"charm.land/fantasy"
@@ -204,6 +211,60 @@ func TestDecide_RequestBody(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, server.count())
 	})
+}
+
+func TestDecide_ImageReferenceCollisions(t *testing.T) {
+	t.Parallel()
+	makePNG := func(pixel byte) fantasy.FilePart {
+		img := image.NewGray(image.Rect(0, 0, 280, 280))
+		img.Pix[0] = pixel
+		var data bytes.Buffer
+		require.NoError(t, png.Encode(&data, img))
+		return fantasy.FilePart{MediaType: "image/png", Data: data.Bytes()}
+	}
+	file, second := makePNG(0), makePNG(255)
+	model, server := newTestModel(t, answerAll)
+	call := noulCall()
+	call.Input = []fantasy.MessagePart{file}
+	_, err := model.Decide(t.Context(), call)
+	require.NoError(t, err)
+	var ref string
+	require.NoError(t, json.Unmarshal(server.last(t).fields(t)["state"], &ref))
+	literal := "literal " + ref + " here"
+	for name, question := range map[string]fantasy.Question{
+		"caption":      fantasy.NoulQuestion{},
+		literal:        fantasy.NoulQuestion{},
+		"instructions": BoxQuestion{Instructions: fantasy.String(literal)},
+		"criteria":     fantasy.NoulQuestion{FalseDescription: fantasy.String(literal)},
+		"level":        fantasy.ScoreQuestion{Levels: []fantasy.ScoreLevel{{Label: literal}}},
+		"option":       fantasy.ChoiceQuestion{Options: []fantasy.ChoiceOption{{Name: literal}}},
+		"description":  fantasy.ChoiceQuestion{Options: []fantasy.ChoiceOption{{Name: "a", Description: fantasy.String(literal)}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			call := textCall(map[string]fantasy.Question{name: question})
+			call.Input = []fantasy.MessagePart{file, file, second}
+			if name == "caption" {
+				call.Input = append(call.Input, fantasy.TextPart{Text: literal})
+			}
+			_, err := model.Decide(t.Context(), call)
+			require.NoError(t, err)
+			fields := server.last(t).fields(t)
+			var assets map[string]wireAsset
+			require.NoError(t, json.Unmarshal(fields["assets"], &assets))
+			keys := slices.Collect(maps.Keys(assets))
+			require.Len(t, keys, 2)
+			require.NotContains(t, keys[0], keys[1])
+			require.NotContains(t, keys[1], keys[0])
+			for key, asset := range assets {
+				require.NotContains(t, literal, key)
+				count := 1
+				if bytes.Equal(asset.Data, file.Data) {
+					count = 2
+				}
+				require.Equal(t, count, strings.Count(string(fields["state"]), key))
+			}
+		})
+	}
 }
 
 func TestDecide_Input(t *testing.T) {
