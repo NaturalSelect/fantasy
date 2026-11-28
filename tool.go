@@ -18,7 +18,10 @@ type ToolInfo struct {
 	Description string         `json:"description"`
 	Parameters  map[string]any `json:"parameters"`
 	Required    []string       `json:"required"`
-	Parallel    bool           `json:"parallel"` // Whether this tool can run in parallel with other tools
+	// Parallel lets this tool run concurrently with adjacent Parallel tool
+	// calls in the same step. A tool without it runs alone, after every
+	// earlier call has finished and before any later call starts.
+	Parallel bool `json:"parallel"`
 }
 
 // ToolCall represents a tool invocation, matching the existing pattern.
@@ -125,7 +128,7 @@ func NewAgentTool[TInput any](
 }
 
 // NewParallelAgentTool creates a typed tool from a function with automatic schema generation.
-// This also marks a tool as safe to run in parallel with other tools.
+// This also marks the tool as safe to run concurrently with adjacent Parallel tool calls.
 func NewParallelAgentTool[TInput any](
 	name string,
 	description string,

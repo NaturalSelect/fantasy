@@ -11,12 +11,13 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
-	"sync"
 
 	"charm.land/fantasy/jsonrepair"
 	"charm.land/fantasy/schema"
 	"github.com/charmbracelet/x/exp/slice"
 )
+
+const defaultMaxParallelToolCalls = 5
 
 // StepResult represents the result of a single step in an agent execution.
 type StepResult struct {
@@ -151,6 +152,7 @@ type agentSettings struct {
 	tools                   []AgentTool
 	toolChoice              *ToolChoice
 	maxRetries              *int
+	maxParallelToolCalls    int
 
 	model LanguageModel
 
@@ -319,7 +321,7 @@ type AgentStreamCall struct {
 	OnToolInputDelta OnToolInputDeltaFunc // Called for tool input deltas
 	OnToolInputEnd   OnToolInputEndFunc   // Called when tool input ends
 	OnToolCall       OnToolCallFunc       // Called when tool call is complete
-	OnToolResult     OnToolResultFunc     // Called when tool execution completes
+	OnToolResult     OnToolResultFunc     // Called once per tool call, in call order and never concurrently
 	OnSource         OnSourceFunc         // Called for source references
 	OnStreamFinish   OnStreamFinishFunc   // Called when stream finishes
 }
@@ -771,6 +773,10 @@ func toResponseMessages(content []Content) []Message {
 	return messages
 }
 
+// executeTools runs a step's tool calls and returns their results in call
+// order. Consecutive Parallel tools run concurrently; every other call waits
+// for all calls before it and runs alone, so the outcome matches running the
+// calls one after another.
 func (a *agent) executeTools(ctx context.Context, allTools []AgentTool, execProviderTools []ExecutableProviderTool, toolCalls []ToolCallContent, toolResultCallback func(result ToolResultContent) error) []ToolResultContent {
 	if len(toolCalls) == 0 {
 		return nil
@@ -787,26 +793,100 @@ func (a *agent) executeTools(ctx context.Context, allTools []AgentTool, execProv
 		execProviderToolMap[ept.GetName()] = ept
 	}
 
-	// Execute all tool calls sequentially in order
-	results := make([]ToolResultContent, 0, len(toolCalls))
-
-	for _, toolCall := range toolCalls {
-		results = append(results, a.executeSingleTool(ctx, toolMap, execProviderToolMap, toolCall, toolResultCallback))
+	limit := a.settings.maxParallelToolCalls
+	if limit < 1 {
+		limit = defaultMaxParallelToolCalls
+	}
+	isParallel := func(i int) bool {
+		tool, exists := toolMap[toolCalls[i].ToolName]
+		return limit > 1 && exists && tool.Info().Parallel
+	}
+	run := func(i int) ToolResultContent {
+		return a.executeSingleTool(ctx, toolMap, execProviderToolMap, toolCalls[i])
 	}
 
-	return results
+	collector := &resultCollector{
+		results:  make([]ToolResultContent, len(toolCalls)),
+		done:     make([]bool, len(toolCalls)),
+		callback: toolResultCallback,
+	}
+	for start := 0; start < len(toolCalls); {
+		end := start + 1
+		if isParallel(start) {
+			for end < len(toolCalls) && isParallel(end) {
+				end++
+			}
+		}
+		if end-start == 1 {
+			collector.add(start, run(start))
+		} else {
+			runConcurrently(start, end, limit, run, collector)
+		}
+		start = end
+	}
+	return collector.results
+}
+
+// resultCollector hands results to its callback in call order, whatever
+// order the calls finish in. It is not safe for concurrent use.
+type resultCollector struct {
+	results   []ToolResultContent
+	done      []bool
+	delivered int
+	callback  func(result ToolResultContent) error
+}
+
+func (c *resultCollector) add(index int, result ToolResultContent) {
+	c.results[index] = result
+	c.done[index] = true
+	for c.delivered < len(c.results) && c.done[c.delivered] {
+		if c.callback != nil {
+			_ = c.callback(c.results[c.delivered])
+		}
+		c.delivered++
+	}
+}
+
+// runConcurrently runs run(i) for every i in [start, end) with at most limit
+// calls in flight and returns once all have finished. Results reach the
+// collector only from the calling goroutine, so its callback never runs
+// concurrently.
+func runConcurrently(start, end, limit int, run func(i int) ToolResultContent, collector *resultCollector) {
+	type indexedResult struct {
+		index  int
+		result ToolResultContent
+	}
+	finished := make(chan indexedResult, end-start)
+	slots := make(chan struct{}, limit)
+	next := start
+	for received := 0; received < end-start; {
+		// NOTE: A nil channel never becomes ready, which disables the launch case once every call has started.
+		var launch chan<- struct{}
+		if next < end {
+			launch = slots
+		}
+		select {
+		case launch <- struct{}{}:
+			i := next
+			next++
+			go func() {
+				defer func() { <-slots }()
+				finished <- indexedResult{index: i, result: run(i)}
+			}()
+		case r := <-finished:
+			received++
+			collector.add(r.index, r.result)
+		}
+	}
 }
 
 // executeSingleTool runs one tool call. A tool that fails, by any means,
 // produces an error result the model can act on.
-func (a *agent) executeSingleTool(ctx context.Context, toolMap map[string]AgentTool, execProviderToolMap map[string]ExecutableProviderTool, toolCall ToolCallContent, toolResultCallback func(result ToolResultContent) error) (result ToolResultContent) {
-	result = ToolResultContent{
+func (a *agent) executeSingleTool(ctx context.Context, toolMap map[string]AgentTool, execProviderToolMap map[string]ExecutableProviderTool, toolCall ToolCallContent) ToolResultContent {
+	result := ToolResultContent{
 		ToolCallID:       toolCall.ToolCallID,
 		ToolName:         toolCall.ToolName,
 		ProviderExecuted: false,
-	}
-	if toolResultCallback != nil {
-		defer func() { _ = toolResultCallback(result) }()
 	}
 
 	if toolCall.Invalid {
@@ -824,6 +904,11 @@ func (a *agent) executeSingleTool(ctx context.Context, toolMap map[string]AgentT
 	}
 	if runTool == nil {
 		result.Result = ToolResultOutputContentError{Error: errors.New("tool not found: " + toolCall.ToolName)}
+		return result
+	}
+	// A canceled run starts no further tools.
+	if err := ctx.Err(); err != nil {
+		result.Result = ToolResultOutputContentError{Error: err}
 		return result
 	}
 
@@ -853,7 +938,7 @@ func (a *agent) executeSingleTool(ctx context.Context, toolMap map[string]AgentT
 
 // runToolSafely invokes a tool's run function and converts any panic into a
 // failed tool result. Tool implementations run on goroutines spawned by the
-// agent's step processor where an unrecovered panic would crash the entire
+// agent's tool scheduler where an unrecovered panic would crash the entire
 // host process, so this boundary is the last line of defense. The panic
 // value and stack trace are captured in the returned error so they are
 // preserved in the conversation transcript and any persisted logs.
@@ -1372,6 +1457,16 @@ func WithMaxRetries(maxRetries int) AgentOption {
 	}
 }
 
+// WithMaxParallelToolCalls caps how many Parallel tools the agent runs at once
+// within a step. Values below 1 select the default, and 1 runs every tool
+// serially. This limits the agent's own execution and is unrelated to whether
+// a provider lets the model emit several tool calls in one turn.
+func WithMaxParallelToolCalls(n int) AgentOption {
+	return func(s *agentSettings) {
+		s.maxParallelToolCalls = n
+	}
+}
+
 // WithOnRetry sets the retry callback for the agent.
 func WithOnRetry(callback OnRetryCallback) AgentOption {
 	return func(s *agentSettings) {
@@ -1396,12 +1491,6 @@ func (a *agent) processStepStream(ctx context.Context, stream StreamResponse, op
 	}
 	activeReasoningContent := make(map[string]reasoningContent)
 
-	// Set up concurrent tool execution
-	type toolExecutionRequest struct {
-		toolCall ToolCallContent
-		parallel bool
-	}
-	var pendingDispatches []toolExecutionRequest
 	// Raw tool calls as emitted by the provider, before validation/repair,
 	// each with the position in stepContent at which it was emitted. They
 	// are processed only after the stream ends and the finish reason is
@@ -1412,17 +1501,6 @@ func (a *agent) processStepStream(ctx context.Context, stream StreamResponse, op
 		toolCall     ToolCallContent
 	}
 	var rawToolCalls []rawToolCall
-
-	// Create a map for quick tool lookup
-	toolMap := make(map[string]AgentTool)
-	for _, tool := range stepTools {
-		toolMap[tool.Info().Name] = tool
-	}
-
-	execProviderToolMap := make(map[string]ExecutableProviderTool, len(execProviderTools))
-	for _, ept := range execProviderTools {
-		execProviderToolMap[ept.GetName()] = ept
-	}
 
 	// Process stream parts
 	for part := range stream {
@@ -1685,45 +1763,15 @@ func (a *agent) processStepStream(ctx context.Context, stream StreamResponse, op
 				return stepExecutionResult{}, err
 			}
 		}
-
-		// Determine if tool can run in parallel
-		isParallel := false
-		if tool, exists := toolMap[validatedToolCall.ToolName]; exists {
-			isParallel = tool.Info().Parallel
-		}
-
-		// Buffer dispatch until stream is fully consumed so that all
-		// OnToolCall callbacks complete before any tool result is written.
-		pendingDispatches = append(pendingDispatches, toolExecutionRequest{toolCall: validatedToolCall, parallel: isParallel})
 	}
 
-	// Run the buffered calls now that every OnToolCall callback has fired.
+	// Run the calls now that every OnToolCall callback has fired.
 	// Dispatch only on an explicit tool-calls turn: any other finish reason
 	// can accompany arguments that were cut short, and running those is how
 	// truncated input reaches tools (CHARM-2020).
-	toolResults := make([]ToolResultContent, 0, len(pendingDispatches))
+	var toolResults []ToolResultContent
 	if stepFinishReason == FinishReasonToolCalls {
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		parallelSem := make(chan struct{}, 5)
-		run := func(req toolExecutionRequest) {
-			result := a.executeSingleTool(ctx, toolMap, execProviderToolMap, req.toolCall, opts.OnToolResult)
-			mu.Lock()
-			toolResults = append(toolResults, result)
-			mu.Unlock()
-		}
-		for _, req := range pendingDispatches {
-			if !req.parallel {
-				run(req)
-				continue
-			}
-			parallelSem <- struct{}{}
-			wg.Go(func() {
-				defer func() { <-parallelSem }()
-				run(req)
-			})
-		}
-		wg.Wait()
+		toolResults = a.executeTools(ctx, stepTools, execProviderTools, stepToolCalls, opts.OnToolResult)
 	}
 
 	// Stop a canceled run rather than looping back to the model.
@@ -1731,21 +1779,11 @@ func (a *agent) processStepStream(ctx context.Context, stream StreamResponse, op
 		return stepExecutionResult{}, err
 	}
 
-	// Add tool results to content in the order the model called the tools,
-	// not the order they completed in (F6, CHARM-2020). Results carry their
-	// call id; providers that pair results with calls positionally, and any
-	// consumer diffing step content, depend on call order.
-	if len(toolResults) > 0 {
-		positionByCallID := make(map[string]int, len(pendingDispatches))
-		for i, req := range pendingDispatches {
-			positionByCallID[req.toolCall.ToolCallID] = i
-		}
-		slices.SortStableFunc(toolResults, func(a, b ToolResultContent) int {
-			return cmp.Compare(positionByCallID[a.ToolCallID], positionByCallID[b.ToolCallID])
-		})
-		for _, result := range toolResults {
-			stepContent = append(stepContent, result)
-		}
+	// Results arrive in the order the model called the tools (F6, CHARM-2020).
+	// Providers that pair results with calls positionally, and any consumer
+	// diffing step content, depend on call order.
+	for _, result := range toolResults {
+		stepContent = append(stepContent, result)
 	}
 
 	stepResult := StepResult{
