@@ -428,6 +428,32 @@ func TestEmbeddingModel_Gemini(t *testing.T) {
 	})
 }
 
+func TestEmbeddingModel_FileURL(t *testing.T) {
+	t.Parallel()
+	model, recorder := newGeminiEmbeddingModel(t, http.StatusOK, geminiEmbeddingResponse(nil, []float32{1}), "gemini-embedding-2")
+	file := fantasy.FileURLPart{
+		URL: "https://generativelanguage.googleapis.com/v1beta/files/abc", MediaType: "image/png", Filename: "photo.png",
+		ProviderOptions: NewProviderFileOptions(&ProviderFileOptions{Resolution: new("high")}),
+	}
+	response, err := model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: []fantasy.EmbeddingInput{{Parts: []fantasy.MessagePart{&file}}}})
+	require.NoError(t, err)
+	request := recorder.only(t)
+	require.Equal(t, "/v1beta/models/gemini-embedding-2:batchEmbedContents", request.path)
+	require.Equal(t, []map[string]any{{"fileData": map[string]any{"fileUri": file.URL, "mimeType": file.MediaType}}}, requestParts(t, geminiRequests(t, request)[0]))
+	require.Equal(t, []string{"file_options"}, warningSettings(response.Warnings))
+	require.Equal(t, fantasy.CallWarningTypeUnsupportedSetting, response.Warnings[0].Type)
+}
+
+func TestEmbeddingModel_UnsupportedFileURLMediaType(t *testing.T) {
+	t.Parallel()
+	model, recorder := newGeminiEmbeddingModel(t, http.StatusOK, nil, "gemini-embedding-2")
+	_, err := model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: []fantasy.EmbeddingInput{{Parts: []fantasy.MessagePart{
+		fantasy.TextPart{Text: "archive"}, fantasy.FileURLPart{URL: "gs://bucket/archive", MediaType: "application/zip"},
+	}}}})
+	require.Contains(t, requireInvalidEmbeddingArgument(t, err).Message, `input 0 part 1: media type "application/zip" is not supported`)
+	require.Empty(t, recorder.requests())
+}
+
 func TestEmbeddingModel_InvalidArguments(t *testing.T) {
 	t.Parallel()
 
@@ -821,6 +847,7 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 			Inputs: []fantasy.EmbeddingInput{{Parts: []fantasy.MessagePart{
 				fantasy.TextPart{Text: "a scanned invoice"},
 				embeddingFile("application/pdf", "pdf-bytes"),
+				fantasy.FileURLPart{URL: "gs://bucket/receipt", MediaType: "application/pdf"},
 			}}},
 			ProviderOptions: NewEmbeddingProviderOptions(&EmbeddingProviderOptions{
 				DocumentOCR:          new(true),
@@ -832,9 +859,10 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 		request := recorder.only(t)
 		require.True(t, strings.HasSuffix(request.path, "/publishers/google/models/gemini-embedding-2:embedContent"), request.path)
 		parts := requestParts(t, request.body)
-		require.Len(t, parts, 2)
+		require.Len(t, parts, 3)
 		require.Equal(t, "a scanned invoice", parts[0]["text"])
 		require.Equal(t, "application/pdf", parts[1]["inlineData"].(map[string]any)["mimeType"])
+		require.Equal(t, map[string]any{"fileData": map[string]any{"fileUri": "gs://bucket/receipt", "mimeType": "application/pdf"}}, parts[2])
 		config := request.body["embedContentConfig"].(map[string]any)
 		require.Equal(t, true, config["documentOcr"])
 		require.Equal(t, false, config["audioTrackExtraction"])
@@ -852,7 +880,10 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 		}, "gemini-embedding-2")
 
 		response, err := model.Embed(t.Context(), fantasy.EmbeddingCall{
-			Inputs:          fantasy.TextEmbeddingInputs("first", "second"),
+			Inputs: []fantasy.EmbeddingInput{
+				fantasy.TextEmbeddingInput("first"),
+				{Parts: []fantasy.MessagePart{fantasy.FileURLPart{URL: "gs://bucket/scan", MediaType: "image/png"}}},
+			},
 			ProviderOptions: NewEmbeddingProviderOptions(&EmbeddingProviderOptions{DocumentOCR: new(true)}),
 		})
 		require.NoError(t, err)
@@ -862,7 +893,7 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 		requests := geminiRequests(t, request)
 		require.Len(t, requests, 2)
 		require.Equal(t, "first", requestParts(t, requests[0])[0]["text"])
-		require.Equal(t, "second", requestParts(t, requests[1])[0]["text"])
+		require.Equal(t, []map[string]any{{"fileData": map[string]any{"fileUri": "gs://bucket/scan", "mimeType": "image/png"}}}, requestParts(t, requests[1]))
 		require.Equal(t, true, requests[0]["embedContentConfig"].(map[string]any)["documentOcr"])
 
 		require.Equal(t, [][]float32{{1, 2}, {3, 4}}, response.Embeddings)
@@ -894,6 +925,16 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 		require.Empty(t, recorder.requests())
 	})
 
+	t.Run("file URL first on predict", func(t *testing.T) {
+		t.Parallel()
+		model, recorder := newVertexEmbeddingModel(t, http.StatusOK, nil, "text-embedding-005")
+		_, err := model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: []fantasy.EmbeddingInput{{Parts: []fantasy.MessagePart{
+			fantasy.FileURLPart{URL: "gs://bucket/cat", MediaType: "image/png"}, fantasy.TextPart{Text: "cat"},
+		}}}})
+		require.Equal(t, "input 0: the Vertex :predict route requires text in the first part", requireInvalidEmbeddingArgument(t, err).Message)
+		require.Empty(t, recorder.requests())
+	})
+
 	t.Run("should only send the text of the first part to predict models", func(t *testing.T) {
 		t.Parallel()
 
@@ -905,6 +946,7 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 				fantasy.TextPart{Text: "first part"},
 				fantasy.TextPart{Text: "second part"},
 				embeddingFile("image/png", "cat"),
+				fantasy.FileURLPart{URL: "gs://bucket/cat", MediaType: "image/png"},
 			}},
 		}})
 		require.NoError(t, err)

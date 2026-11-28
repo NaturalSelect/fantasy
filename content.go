@@ -3,6 +3,8 @@ package fantasy
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/url"
 )
 
 // ProviderOptionsData is an interface for provider-specific options data.
@@ -234,6 +236,35 @@ func (f FilePart) Options() ProviderOptions {
 	return f.ProviderOptions
 }
 
+// FileURLPart references a file by URL instead of carrying its bytes, such as a
+// Gemini Files API URI, a gs:// object or an https URL. Each provider decides
+// which URLs it accepts.
+// NOTE: Language models do not read this part yet and skip it.
+type FileURLPart struct {
+	URL             string          `json:"url"`
+	MediaType       string          `json:"media_type"`
+	Filename        string          `json:"filename"`
+	ProviderOptions ProviderOptions `json:"provider_options"`
+}
+
+// GetType returns the type of the file URL part.
+func (f FileURLPart) GetType() ContentType {
+	return ContentTypeFileURL
+}
+
+// Options returns the provider options for the file URL part.
+func (f FileURLPart) Options() ProviderOptions {
+	return f.ProviderOptions
+}
+
+func (f FileURLPart) validateURL() error {
+	u, err := url.Parse(f.URL)
+	if err != nil || !u.IsAbs() {
+		return errors.New("file URL must be absolute")
+	}
+	return nil
+}
+
 // ToolCallPart represents a tool call in a message.
 type ToolCallPart struct {
 	ToolCallID       string          `json:"tool_call_id"`
@@ -347,6 +378,8 @@ const (
 	ContentTypeReasoning ContentType = "reasoning"
 	// ContentTypeFile represents file content.
 	ContentTypeFile ContentType = "file"
+	// ContentTypeFileURL represents a file referenced by URL.
+	ContentTypeFileURL ContentType = "file-url"
 	// ContentTypeSource represents source content.
 	ContentTypeSource ContentType = "source"
 	// ContentTypeToolCall represents a tool call.

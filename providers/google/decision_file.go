@@ -40,10 +40,18 @@ var (
 	})
 )
 
-func decisionFileContent(i int, file fantasy.FilePart) (decisions.DecisionInputContent, error) {
-	mediaType, _, err := mime.ParseMediaType(file.MediaType)
+type decisionFile struct {
+	mediaType string
+	filename  string
+	options   fantasy.ProviderOptions
+	data      []byte
+	uri       *string
+}
+
+func decisionFileContent(i int, file decisionFile) (decisions.DecisionInputContent, error) {
+	mediaType, _, err := mime.ParseMediaType(file.mediaType)
 	if err != nil {
-		return decisions.DecisionInputContent{}, invalidDecisionArgument("input part %d: invalid media type %q", i, file.MediaType)
+		return decisions.DecisionInputContent{}, invalidDecisionArgument("input part %d: invalid media type %q", i, file.mediaType)
 	}
 	var kind decisions.DecisionInputContentType
 	switch {
@@ -59,7 +67,7 @@ func decisionFileContent(i int, file fantasy.FilePart) (decisions.DecisionInputC
 		return decisions.DecisionInputContent{}, invalidDecisionArgument("input part %d: media type %q is not supported; images: %v; audio: %v; video: %v; documents: %v",
 			i, mediaType, decisionImageTypes, decisionAudioTypes, decisionVideoTypes, decisionDocumentTypes)
 	}
-	raw := file.ProviderOptions[Name]
+	raw := file.options[Name]
 	opts, ok := raw.(*ProviderFileOptions)
 	if raw != nil && !ok {
 		return decisions.DecisionInputContent{}, invalidDecisionArgument("input part %d: expected *google.ProviderFileOptions, got %T", i, raw)
@@ -68,13 +76,16 @@ func decisionFileContent(i int, file fantasy.FilePart) (decisions.DecisionInputC
 	if err := opts.validateDecisionFile(i, kind, mediaType); err != nil {
 		return decisions.DecisionInputContent{}, err
 	}
-	data := base64.StdEncoding.EncodeToString(file.Data)
+	var data *string
+	if file.data != nil {
+		data = new(base64.StdEncoding.EncodeToString(file.data))
+	}
 	resolution := (*gi.MediaResolution)(opts.Resolution)
 	switch kind {
 	case decisions.DecisionInputContentTypeImage:
-		return decisions.NewDecisionInputContent(gi.ImageContent{Data: &data, MimeType: new(gi.ImageContentMimeType(mediaType)), Resolution: resolution}), nil
+		return decisions.NewDecisionInputContent(gi.ImageContent{Data: data, URI: file.uri, MimeType: new(gi.ImageContentMimeType(mediaType)), Resolution: resolution}), nil
 	case decisions.DecisionInputContentTypeAudio:
-		audio := gi.AudioContent{Data: &data, MimeType: new(gi.AudioContentMimeType(mediaType))}
+		audio := gi.AudioContent{Data: data, URI: file.uri, MimeType: new(gi.AudioContentMimeType(mediaType))}
 		if opts.StartOffset != nil || opts.EndOffset != nil {
 			audio.Processing = new(gi.NewAudioProcessing(gi.NewAudioMediaProcessing(gi.AudioStaticMediaProcessing{
 				StartOffset: decisionOffset(opts.StartOffset), EndOffset: decisionOffset(opts.EndOffset),
@@ -82,9 +93,9 @@ func decisionFileContent(i int, file fantasy.FilePart) (decisions.DecisionInputC
 		}
 		return decisions.NewDecisionInputContent(audio), nil
 	case decisions.DecisionInputContentTypeVideo:
-		video := gi.VideoContent{Data: &data, MimeType: new(gi.VideoContentMimeType(mediaType)), Resolution: resolution}
-		if file.Filename != "" {
-			video.Name = &file.Filename
+		video := gi.VideoContent{Data: data, URI: file.uri, MimeType: new(gi.VideoContentMimeType(mediaType)), Resolution: resolution}
+		if file.filename != "" {
+			video.Name = &file.filename
 		}
 		if opts.StartOffset != nil || opts.EndOffset != nil || opts.FPS != nil {
 			video.Processing = new(gi.NewProcessing(gi.NewMediaProcessing(gi.StaticMediaProcessing{
@@ -93,7 +104,7 @@ func decisionFileContent(i int, file fantasy.FilePart) (decisions.DecisionInputC
 		}
 		return decisions.NewDecisionInputContent(video), nil
 	default:
-		doc := gi.DocumentContent{Data: &data, MimeType: new(gi.DocumentContentMimeType(mediaType)), Resolution: resolution}
+		doc := gi.DocumentContent{Data: data, URI: file.uri, MimeType: new(gi.DocumentContentMimeType(mediaType)), Resolution: resolution}
 		var processing gi.DocumentStaticMediaProcessing
 		if opts.StartPage != nil || opts.EndPage != nil {
 			processing.PageOptions = &gi.PageProcessingOptions{StartPage: opts.StartPage, EndPage: opts.EndPage}

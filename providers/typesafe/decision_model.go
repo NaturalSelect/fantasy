@@ -241,6 +241,9 @@ func (m *decisionModel) buildRequest(call fantasy.DecisionCall, options *Decisio
 	segments := make([]string, len(call.Input))
 	var images []int
 	for i, part := range call.Input {
+		if _, ok := fantasy.AsMessagePart[fantasy.FileURLPart](part); ok {
+			return wireRequest{}, invalidArgumentf("input part %d: TypeSafe needs image bytes; use a file part or the Assets option", i)
+		}
 		if text, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok {
 			segments[i] = text.Text
 		} else {

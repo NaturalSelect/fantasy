@@ -218,19 +218,20 @@ func embeddingContents(inputs []fantasy.EmbeddingInput) ([]*genai.Content, error
 				parts[j] = &genai.Part{Text: text.Text}
 				continue
 			}
-			file, ok := fantasy.AsMessagePart[fantasy.FilePart](part)
-			if !ok {
-				// NOTE: EmbeddingCall.Validate already rejected other part types,
-				// so this only guards against that check changing.
+			var mediaType string
+			if file, ok := fantasy.AsMessagePart[fantasy.FilePart](part); ok {
+				mediaType = file.MediaType
+				parts[j] = &genai.Part{InlineData: &genai.Blob{Data: file.Data, MIMEType: mediaType}}
+			} else if u, ok := fantasy.AsMessagePart[fantasy.FileURLPart](part); ok {
+				mediaType = u.MediaType
+				parts[j] = &genai.Part{FileData: &genai.FileData{FileURI: u.URL, MIMEType: mediaType}}
+			} else {
 				return nil, invalidEmbeddingArgument("input %d part %d: unsupported part type, use text or files", i, j)
 			}
-			// NOTE: This is the only check on files. Whether the model can embed
-			// a given kind of file is left to the service, so gemini-embedding-001
-			// still gets images and the service answers with its own error.
-			if !isEmbeddingMediaType(file.MediaType) {
-				return nil, invalidEmbeddingArgument("input %d part %d: media type %q is not supported, use image/*, audio/*, video/* or application/pdf", i, j, file.MediaType)
+			// NOTE: The service decides which of these modalities a particular model accepts.
+			if !isEmbeddingMediaType(mediaType) {
+				return nil, invalidEmbeddingArgument("input %d part %d: media type %q is not supported, use image/*, audio/*, video/* or application/pdf", i, j, mediaType)
 			}
-			parts[j] = &genai.Part{InlineData: &genai.Blob{Data: file.Data, MIMEType: file.MediaType}}
 		}
 		contents[i] = &genai.Content{Parts: parts}
 	}

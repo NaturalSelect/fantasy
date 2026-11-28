@@ -191,7 +191,7 @@ func TestDecisionCall_Validate(t *testing.T) {
 			mutate: func(c *DecisionCall) {
 				c.Input = append(c.Input, ReasoningPart{Text: "hmm"})
 			},
-			wantErr: "use text or file parts",
+			wantErr: "use text, file or file URL parts",
 		},
 		{
 			name:    "no questions",
@@ -406,10 +406,40 @@ func TestRenderText_TypedNil(t *testing.T) {
 	}
 }
 
+func TestDecisionCall_ValidateFileURLPart(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		part    MessagePart
+		wantErr string
+	}{
+		{"https", FileURLPart{URL: "https://example.org/file", MediaType: "image/png"}, ""},
+		{"gs", &FileURLPart{URL: "gs://bucket/file", MediaType: "application/pdf"}, ""},
+		{"empty URL", FileURLPart{MediaType: "image/png"}, "file URL must be absolute"},
+		{"relative URL", FileURLPart{URL: "files/abc", MediaType: "image/png"}, "file URL must be absolute"},
+		{"malformed URL", FileURLPart{URL: "https://%zz", MediaType: "image/png"}, "file URL must be absolute"},
+		{"missing media type", FileURLPart{URL: "gs://bucket/file"}, "invalid media type"},
+		{"invalid media type", FileURLPart{URL: "gs://bucket/file", MediaType: "image/png; broken"}, "invalid media type"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call := validDecisionCall()
+			call.Input = append(call.Input, tc.part)
+			err := call.Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorAs(t, err, new(*Error))
+			require.ErrorContains(t, err, "invalid argument: input part 1: "+tc.wantErr)
+		})
+	}
+}
+
 func TestDecisionCall_ValidateTypedNilPart(t *testing.T) {
 	t.Parallel()
 
-	for _, part := range []MessagePart{(*TextPart)(nil), (*FilePart)(nil)} {
+	for _, part := range []MessagePart{(*TextPart)(nil), (*FilePart)(nil), (*FileURLPart)(nil)} {
 		call := validDecisionCall()
 		call.Input = append(call.Input, part)
 		var err error

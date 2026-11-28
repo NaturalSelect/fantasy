@@ -233,6 +233,40 @@ func TestDecide_StructuredQuestions(t *testing.T) {
 	require.JSONEq(t, `{"type":"box","instructions":["example"]}`, r.question(t, "b"))
 }
 
+func TestDecide_RejectsFileURLPart(t *testing.T) {
+	t.Parallel()
+	urlPart := fantasy.FileURLPart{URL: "https://example.com/photo.png", MediaType: "image/png"}
+	text := fantasy.TextPart{Text: "Describe the images"}
+	var data bytes.Buffer
+	require.NoError(t, png.Encode(&data, image.NewGray(image.Rect(0, 0, 280, 280))))
+	file := fantasy.FilePart{MediaType: "image/png", Data: data.Bytes()}
+	for _, tc := range []struct {
+		name  string
+		input []fantasy.MessagePart
+		index int
+	}{
+		{"value alone", []fantasy.MessagePart{urlPart}, 0},
+		{"pointer alone", []fantasy.MessagePart{&urlPart}, 0},
+		{"value mixed", []fantasy.MessagePart{text, file, urlPart}, 2},
+		{"pointer mixed", []fantasy.MessagePart{text, &urlPart, file}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call := noulCall()
+			call.Input = tc.input
+			requireInvalidCall(t, call, fmt.Sprintf("input part %d: TypeSafe needs image bytes", tc.index), "use a file part or the Assets option")
+		})
+	}
+}
+
+func TestAddImages_UnexpectedPart(t *testing.T) {
+	r := wireRequest{State: json.RawMessage(`"hello"`)}
+	err := r.addImages([]fantasy.MessagePart{fantasy.TextPart{Text: "hello"}}, []string{"hello"}, []int{0}, nil)
+	var internal *fantasy.Error
+	require.ErrorAs(t, err, &internal)
+	require.Equal(t, "internal error", internal.Title)
+	require.Contains(t, internal.Message, "input part 0")
+}
+
 func TestDecide_ImageReferenceCollisions(t *testing.T) {
 	t.Parallel()
 	makePNG := func(pixel byte) fantasy.FilePart {

@@ -10,7 +10,7 @@ import (
 type EmbeddingInput struct {
 	// Parts accepts TextPart and FilePart values. Providers whose models only
 	// embed text reject files. Models that embed several parts together return
-	// one vector for the whole input.
+	// one vector for the whole input. Only Google currently supports FileURLPart.
 	Parts []MessagePart `json:"parts"`
 }
 
@@ -88,7 +88,16 @@ func validateEmbeddingPart(part MessagePart) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("unsupported part type %q, use text or files", part.GetType())
+	if file, ok := AsMessagePart[FileURLPart](part); ok {
+		if err := file.validateURL(); err != nil {
+			return err
+		}
+		if file.MediaType == "" {
+			return errors.New("file has no media type")
+		}
+		return nil
+	}
+	return fmt.Errorf("unsupported part type %q, use text, file or file URL parts", part.GetType())
 }
 
 // EmbeddingResponse represents a response from an embedding model.

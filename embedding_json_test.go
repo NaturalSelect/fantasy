@@ -99,6 +99,7 @@ func TestEmbeddingCall_JSON(t *testing.T) {
 		Inputs: []EmbeddingInput{{Parts: []MessagePart{
 			TextPart{Text: "cat", ProviderOptions: opts},
 			FilePart{Filename: "cat.png", MediaType: "image/png", Data: []byte{1, 2}},
+			FileURLPart{URL: "gs://bucket/cat.png", MediaType: "image/png"},
 		}}, TextEmbeddingInput("dog")},
 		Dimensions:      new(int64(12)),
 		ProviderOptions: opts,

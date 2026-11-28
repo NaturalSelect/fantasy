@@ -60,6 +60,13 @@ func (m imageModel) Generate(ctx context.Context, call fantasy.ImageCall) (*fant
 	if err != nil {
 		return nil, err
 	}
+	if options.InputFidelity != nil {
+		switch openai.ImageEditParamsInputFidelity(*options.InputFidelity) {
+		case openai.ImageEditParamsInputFidelityHigh, openai.ImageEditParamsInputFidelityLow:
+		default:
+			return nil, &fantasy.Error{Title: "invalid argument", Message: `input_fidelity must be "high" or "low"`}
+		}
+	}
 	warnings := imageCallWarnings(call, options)
 	requestOptions := imageCallRequestOptions(call)
 
@@ -77,7 +84,7 @@ func (m imageModel) Generate(ctx context.Context, call fantasy.ImageCall) (*fant
 		return nil, toProviderErr(err)
 	}
 
-	return toImageResponse(response, warnings)
+	return toImageResponse(response, m.modelID, warnings)
 }
 
 func imageProviderOptions(call fantasy.ImageCall) (*ImageProviderOptions, error) {
@@ -105,6 +112,13 @@ func imageCallWarnings(call fantasy.ImageCall, options *ImageProviderOptions) []
 		warnings = append(warnings, fantasy.CallWarning{
 			Type:    fantasy.CallWarningTypeUnsupportedSetting,
 			Setting: "seed",
+		})
+	}
+	if len(call.Files) == 0 && options.InputFidelity != nil {
+		warnings = append(warnings, fantasy.CallWarning{
+			Type:    fantasy.CallWarningTypeUnsupportedSetting,
+			Setting: "input_fidelity",
+			Message: "only used when editing images",
 		})
 	}
 	if len(call.Files) > 0 && options.Style != nil {
@@ -182,6 +196,9 @@ func (m imageModel) editParams(call fantasy.ImageCall, options *ImageProviderOpt
 		}
 		params.Mask = mask
 	}
+	if options.InputFidelity != nil {
+		params.InputFidelity = openai.ImageEditParamsInputFidelity(*options.InputFidelity)
+	}
 	if options.Moderation != nil {
 		params.SetExtraFields(map[string]any{"moderation": *options.Moderation})
 	}
@@ -231,7 +248,7 @@ func toImageUpload(file fantasy.FilePart) (io.Reader, error) {
 	return openai.File(bytes.NewReader(file.Data), filename, file.MediaType), nil
 }
 
-func toImageResponse(response *openai.ImagesResponse, warnings []fantasy.CallWarning) (*fantasy.ImageResponse, error) {
+func toImageResponse(response *openai.ImagesResponse, modelID string, warnings []fantasy.CallWarning) (*fantasy.ImageResponse, error) {
 	if response == nil {
 		return nil, &fantasy.Error{Title: "invalid response", Message: "provider returned nil response"}
 	}
@@ -257,7 +274,11 @@ func toImageResponse(response *openai.ImagesResponse, warnings []fantasy.CallWar
 		} else {
 			mediaType = http.DetectContentType(data)
 		}
-		images = append(images, fantasy.FileContent{MediaType: mediaType, Data: data})
+		file := fantasy.FileContent{MediaType: mediaType, Data: data}
+		if image.RevisedPrompt != "" {
+			file.ProviderMetadata = fantasy.ProviderMetadata{Name: &ImageFileMetadata{RevisedPrompt: image.RevisedPrompt}}
+		}
+		images = append(images, file)
 	}
 	if urlOnly > 0 {
 		if len(images) == 0 {
@@ -279,12 +300,42 @@ func toImageResponse(response *openai.ImagesResponse, warnings []fantasy.CallWar
 	}
 
 	return &fantasy.ImageResponse{
-		Images:   images,
-		Warnings: warnings,
+		Images:           images,
+		Model:            modelID,
+		ProviderMetadata: imageResponseMetadata(response),
+		Warnings:         warnings,
 		Usage: fantasy.Usage{
 			InputTokens:  response.Usage.InputTokens,
 			OutputTokens: response.Usage.OutputTokens,
 			TotalTokens:  response.Usage.TotalTokens,
 		},
 	}, nil
+}
+
+func imageResponseMetadata(response *openai.ImagesResponse) fantasy.ProviderMetadata {
+	metadata := ImageProviderMetadata{
+		Created:      response.Created,
+		Background:   string(response.Background),
+		OutputFormat: string(response.OutputFormat),
+		Quality:      string(response.Quality),
+		Size:         string(response.Size),
+	}
+	input := response.Usage.InputTokensDetails
+	if input.JSON.ImageTokens.Valid() {
+		metadata.InputImageTokens = new(input.ImageTokens)
+	}
+	if input.JSON.TextTokens.Valid() {
+		metadata.InputTextTokens = new(input.TextTokens)
+	}
+	output := response.Usage.OutputTokensDetails
+	if output.JSON.ImageTokens.Valid() {
+		metadata.OutputImageTokens = new(output.ImageTokens)
+	}
+	if output.JSON.TextTokens.Valid() {
+		metadata.OutputTextTokens = new(output.TextTokens)
+	}
+	if metadata == (ImageProviderMetadata{}) {
+		return nil
+	}
+	return fantasy.ProviderMetadata{Name: &metadata}
 }

@@ -72,8 +72,10 @@ JSON encoding. Use `fantasy.String` to send literal text. TypeSafe allows up to
 64 nested objects and arrays in each state, instructions, or criteria field.
 
 By default, `Input` becomes one string, with generated references for any
-`FilePart` images. To send an object or array as `state`, set `StructuredState`
-and pass exactly one `TextPart` containing the JSON. Put images in `Assets`:
+`FilePart` images. TypeSafe does not support `FileURLPart` because it needs image
+bytes, supplied as a `FilePart` in `Input` or as named `FilePart` values in `Assets`.
+To send an object or array as `state`, set `StructuredState` and pass exactly one
+`TextPart` containing the JSON. Put images in `Assets`:
 
 ```go
 call := fantasy.DecisionCall{

@@ -354,6 +354,7 @@ func TestDecisionModel_Input(t *testing.T) {
 		call.Input = []fantasy.MessagePart{
 			fantasy.TextPart{Text: "Look at this picture:"},
 			fantasy.FilePart{Data: []byte("picture-bytes"), MediaType: "image/png"},
+			fantasy.FileURLPart{URL: "gs://bucket/photo", MediaType: "image/jpeg"},
 			&fantasy.FilePart{Data: []byte("other-bytes"), MediaType: "image/jpeg"},
 			fantasy.TextPart{Text: "What do you see?"},
 		}
@@ -364,6 +365,7 @@ func TestDecisionModel_Input(t *testing.T) {
 		require.Equal(t, []any{
 			map[string]any{"type": "text", "text": "Look at this picture:"},
 			map[string]any{"type": "image", "data": encodeImage("picture-bytes"), "mime_type": "image/png"},
+			map[string]any{"type": "image", "uri": "gs://bucket/photo", "mime_type": "image/jpeg"},
 			map[string]any{"type": "image", "data": encodeImage("other-bytes"), "mime_type": "image/jpeg"},
 			map[string]any{"type": "text", "text": "What do you see?"},
 		}, recorder.only(t).body["input"])
@@ -454,6 +456,19 @@ func TestDecisionModel_FileInput(t *testing.T) {
 			want["data"] = encodeImage("media")
 			require.Equal(t, []any{want}, recorder.only(t).body["input"])
 		})
+		t.Run(tc.name+" URL", func(t *testing.T) {
+			t.Parallel()
+			model, recorder := newGeminiDecisionModel(t, http.StatusOK, blueResponseBody())
+			call := blueCall()
+			const uri = "https://generativelanguage.googleapis.com/v1beta/files/abc"
+			call.Input = []fantasy.MessagePart{&fantasy.FileURLPart{URL: uri, Filename: "clip.mp4", MediaType: tc.mediaType, ProviderOptions: tc.opts}}
+			response, err := model.Decide(t.Context(), call)
+			require.NoError(t, err)
+			require.Empty(t, response.Warnings)
+			want := maps.Clone(tc.want)
+			want["uri"] = uri
+			require.Equal(t, []any{want}, recorder.only(t).body["input"])
+		})
 	}
 }
 
@@ -467,6 +482,16 @@ func TestDecisionModel_UnsupportedMediaType(t *testing.T) {
 	for _, mediaType := range []string{"application/zip", "image/png", "audio/wav", "video/mp4", "application/pdf", "text/csv"} {
 		require.ErrorContains(t, err, mediaType)
 	}
+	require.Empty(t, recorder.requests())
+}
+
+func TestDecisionModel_UnsupportedFileURLMediaType(t *testing.T) {
+	t.Parallel()
+	model, recorder := newGeminiDecisionModel(t, http.StatusOK, blueResponseBody())
+	call := blueCall()
+	call.Input = append(call.Input, fantasy.FileURLPart{URL: "gs://bucket/archive", MediaType: "application/zip"})
+	_, err := model.Decide(t.Context(), call)
+	requireFantasyError(t, err, "invalid argument", `input part 1: media type "application/zip" is not supported`)
 	require.Empty(t, recorder.requests())
 }
 

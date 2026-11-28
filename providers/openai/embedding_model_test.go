@@ -313,6 +313,13 @@ func TestEmbeddingModel_Embed_InvalidCalls(t *testing.T) {
 			message: "input 0: openai embeddings accept exactly one text part per input; files are not supported",
 		},
 		{
+			name: "file URL part",
+			call: fantasy.EmbeddingCall{Inputs: []fantasy.EmbeddingInput{{Parts: []fantasy.MessagePart{
+				fantasy.FileURLPart{URL: "https://example.invalid/cat.png", MediaType: "image/png"},
+			}}}},
+			message: "input 0: openai embeddings accept exactly one text part per input; files are not supported",
+		},
+		{
 			name:    "pointer file part",
 			call:    fantasy.EmbeddingCall{Inputs: []fantasy.EmbeddingInput{{Parts: []fantasy.MessagePart{&file}}}},
 			message: "input 0: openai embeddings accept exactly one text part per input; files are not supported",

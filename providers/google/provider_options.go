@@ -12,6 +12,8 @@ import (
 const (
 	TypeProviderOptions          = Name + ".options"
 	TypeProviderImageOptions     = Name + ".image_options"
+	TypeImageMetadata            = Name + ".image_metadata"
+	TypeImageFileMetadata        = Name + ".image_file_metadata"
 	TypeProviderFileOptions      = Name + ".file_options"
 	TypeProviderEmbeddingOptions = Name + ".embedding_options"
 	TypeEmbeddingMetadata        = Name + ".embedding_metadata"
@@ -29,6 +31,20 @@ func init() {
 	})
 	fantasy.RegisterProviderType(TypeProviderImageOptions, func(data []byte) (fantasy.ProviderOptionsData, error) {
 		var v ImageProviderOptions
+		if err := json.Unmarshal(data, &v); err != nil {
+			return nil, err
+		}
+		return &v, nil
+	})
+	fantasy.RegisterProviderType(TypeImageMetadata, func(data []byte) (fantasy.ProviderOptionsData, error) {
+		var v ImageProviderMetadata
+		if err := json.Unmarshal(data, &v); err != nil {
+			return nil, err
+		}
+		return &v, nil
+	})
+	fantasy.RegisterProviderType(TypeImageFileMetadata, func(data []byte) (fantasy.ProviderOptionsData, error) {
+		var v ImageFileMetadata
 		if err := json.Unmarshal(data, &v); err != nil {
 			return nil, err
 		}
@@ -178,6 +194,10 @@ type ImageProviderOptions struct {
 	PersonGeneration *string `json:"person_generation"`
 	// NOTE: Only Vertex AI accepts an output MIME type.
 	OutputMIMEType *string `json:"output_mime_type"`
+	// NOTE: Only Vertex AI supports compression quality, and only for JPEG output.
+	OutputCompressionQuality *int64 `json:"output_compression_quality,omitempty"`
+	// NOTE: Only Vertex Gemini image models accept ALLOW_PROMINENT_PEOPLE or BLOCK_PROMINENT_PEOPLE.
+	ProminentPeople *string `json:"prominent_people,omitempty"`
 
 	// Imagen only.
 	NegativePrompt    *string  `json:"negative_prompt"`
@@ -197,11 +217,17 @@ func (o ImageProviderOptions) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON implements custom JSON unmarshaling with type info for ImageProviderOptions.
 func (o *ImageProviderOptions) UnmarshalJSON(data []byte) error {
 	type plain ImageProviderOptions
-	var p plain
+	var p struct {
+		plain
+		Data *plain `json:"data"`
+	}
 	if err := fantasy.UnmarshalProviderType(data, &p); err != nil {
 		return err
 	}
-	*o = ImageProviderOptions(p)
+	if p.Data != nil {
+		p.plain = *p.Data
+	}
+	*o = ImageProviderOptions(p.plain)
 	return nil
 }
 
@@ -211,6 +237,60 @@ func NewImageProviderOptions(opts *ImageProviderOptions) fantasy.ProviderOptions
 		return fantasy.ProviderOptions{}
 	}
 	return fantasy.ProviderOptions{Name: opts}
+}
+
+type ImageProviderMetadata struct {
+	Text string `json:"text,omitempty"`
+}
+
+func (m *ImageProviderMetadata) Options() {}
+
+func (m ImageProviderMetadata) MarshalJSON() ([]byte, error) {
+	type plain ImageProviderMetadata
+	return fantasy.MarshalProviderType(TypeImageMetadata, plain(m))
+}
+
+func (m *ImageProviderMetadata) UnmarshalJSON(data []byte) error {
+	type plain ImageProviderMetadata
+	var p struct {
+		plain
+		Data *plain `json:"data"`
+	}
+	if err := fantasy.UnmarshalProviderType(data, &p); err != nil {
+		return err
+	}
+	if p.Data != nil {
+		p.plain = *p.Data
+	}
+	*m = ImageProviderMetadata(p.plain)
+	return nil
+}
+
+type ImageFileMetadata struct {
+	EnhancedPrompt string `json:"enhanced_prompt,omitempty"`
+}
+
+func (m *ImageFileMetadata) Options() {}
+
+func (m ImageFileMetadata) MarshalJSON() ([]byte, error) {
+	type plain ImageFileMetadata
+	return fantasy.MarshalProviderType(TypeImageFileMetadata, plain(m))
+}
+
+func (m *ImageFileMetadata) UnmarshalJSON(data []byte) error {
+	type plain ImageFileMetadata
+	var p struct {
+		plain
+		Data *plain `json:"data"`
+	}
+	if err := fantasy.UnmarshalProviderType(data, &p); err != nil {
+		return err
+	}
+	if p.Data != nil {
+		p.plain = *p.Data
+	}
+	*m = ImageFileMetadata(p.plain)
+	return nil
 }
 
 // ProviderFileOptions tune how a Gemini decision model reads one file part.

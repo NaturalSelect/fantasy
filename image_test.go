@@ -1,6 +1,7 @@
 package fantasy
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -22,12 +23,18 @@ func TestImageJSON(t *testing.T) {
 	t.Run("response", func(t *testing.T) {
 		metadata := ProviderMetadata{"test": new(roundTripProviderData("metadata"))}
 		response := ImageResponse{
+			Model:            "image-v1",
 			Images:           []FileContent{{MediaType: "image/png", Data: []byte{2}, ProviderMetadata: metadata}},
 			Warnings:         []CallWarning{{Message: "note", Tool: FunctionTool{Name: "tool"}}},
 			Usage:            Usage{InputTokens: 2},
 			ProviderMetadata: metadata,
 		}
 		require.Equal(t, response, roundTripJSON(t, response))
+	})
+	t.Run("response without model", func(t *testing.T) {
+		response := ImageResponse{Model: "previous"}
+		require.NoError(t, json.Unmarshal([]byte(`{"images":[]}`), &response))
+		require.Empty(t, response.Model)
 	})
 }
 

@@ -121,7 +121,10 @@ func (r *wireRequest) addImages(input []fantasy.MessagePart, segments []string, 
 	reserved = append(reserved, keys...)
 	reserved = append(reserved, segments...)
 	for _, i := range indices {
-		file, _ := fantasy.AsMessagePart[fantasy.FilePart](input[i])
+		file, ok := fantasy.AsMessagePart[fantasy.FilePart](input[i])
+		if !ok {
+			return &fantasy.Error{Title: "internal error", Message: fmt.Sprintf("input part %d: expected a file part, got %T", i, input[i])}
+		}
 		file, err := checkImage(file, fmt.Sprintf("input part %d", i))
 		if err != nil {
 			return err

@@ -35,7 +35,9 @@ const (
 	TypeProviderFileOptions = Name + ".file_options"
 	TypeProviderMetadata    = Name + ".metadata"
 
-	TypeProviderImageOptions = Name + ".image_options"
+	TypeProviderImageOptions      = Name + ".image_options"
+	TypeProviderImageMetadata     = Name + ".image_metadata"
+	TypeProviderImageFileMetadata = Name + ".image_file_metadata"
 
 	TypeProviderEmbeddingOptions = Name + ".embedding_options"
 )
@@ -65,6 +67,20 @@ func init() {
 	})
 	fantasy.RegisterProviderType(TypeProviderImageOptions, func(data []byte) (fantasy.ProviderOptionsData, error) {
 		var v ImageProviderOptions
+		if err := json.Unmarshal(data, &v); err != nil {
+			return nil, err
+		}
+		return &v, nil
+	})
+	fantasy.RegisterProviderType(TypeProviderImageMetadata, func(data []byte) (fantasy.ProviderOptionsData, error) {
+		var v ImageProviderMetadata
+		if err := json.Unmarshal(data, &v); err != nil {
+			return nil, err
+		}
+		return &v, nil
+	})
+	fantasy.RegisterProviderType(TypeProviderImageFileMetadata, func(data []byte) (fantasy.ProviderOptionsData, error) {
+		var v ImageFileMetadata
 		if err := json.Unmarshal(data, &v); err != nil {
 			return nil, err
 		}
@@ -211,6 +227,8 @@ type ImageProviderOptions struct {
 	OutputFormat      *string `json:"output_format"`
 	OutputCompression *int64  `json:"output_compression"`
 	Moderation        *string `json:"moderation"`
+	// NOTE: input fidelity ("high" or "low") applies only to edits; gpt-image-2 ignores it.
+	InputFidelity *string `json:"input_fidelity,omitempty"`
 	// NOTE: style only applies when generating without reference images.
 	Style *string `json:"style"`
 	User  *string `json:"user"`
@@ -228,11 +246,25 @@ func (o ImageProviderOptions) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON implements custom JSON unmarshaling with type info for ImageProviderOptions.
 func (o *ImageProviderOptions) UnmarshalJSON(data []byte) error {
 	type plain ImageProviderOptions
-	var p plain
+	return unmarshalImageProviderData(data, (*plain)(o))
+}
+
+func unmarshalImageProviderData[T any](data []byte, target *T) error {
+	// NOTE: the registry passes the inner payload; standalone JSON includes the envelope.
+	var envelope struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return err
+	}
+	if envelope.Data != nil {
+		data = envelope.Data
+	}
+	var p T
 	if err := fantasy.UnmarshalProviderType(data, &p); err != nil {
 		return err
 	}
-	*o = ImageProviderOptions(p)
+	*target = p
 	return nil
 }
 
@@ -244,6 +276,48 @@ func NewImageProviderOptions(opts *ImageProviderOptions) fantasy.ProviderOptions
 	return fantasy.ProviderOptions{
 		Name: opts,
 	}
+}
+
+// NOTE: ImageProviderMetadata is set on ImageResponse.ProviderMetadata["openai"].
+type ImageProviderMetadata struct {
+	Created           int64  `json:"created,omitempty"`
+	Background        string `json:"background,omitempty"`
+	OutputFormat      string `json:"output_format,omitempty"`
+	Quality           string `json:"quality,omitempty"`
+	Size              string `json:"size,omitempty"`
+	InputImageTokens  *int64 `json:"input_image_tokens,omitempty"`
+	InputTextTokens   *int64 `json:"input_text_tokens,omitempty"`
+	OutputImageTokens *int64 `json:"output_image_tokens,omitempty"`
+	OutputTextTokens  *int64 `json:"output_text_tokens,omitempty"`
+}
+
+func (*ImageProviderMetadata) Options() {}
+
+func (m ImageProviderMetadata) MarshalJSON() ([]byte, error) {
+	type plain ImageProviderMetadata
+	return fantasy.MarshalProviderType(TypeProviderImageMetadata, plain(m))
+}
+
+func (m *ImageProviderMetadata) UnmarshalJSON(data []byte) error {
+	type plain ImageProviderMetadata
+	return unmarshalImageProviderData(data, (*plain)(m))
+}
+
+// NOTE: ImageFileMetadata is set on each generated image's ProviderMetadata["openai"].
+type ImageFileMetadata struct {
+	RevisedPrompt string `json:"revised_prompt,omitempty"`
+}
+
+func (*ImageFileMetadata) Options() {}
+
+func (m ImageFileMetadata) MarshalJSON() ([]byte, error) {
+	type plain ImageFileMetadata
+	return fantasy.MarshalProviderType(TypeProviderImageFileMetadata, plain(m))
+}
+
+func (m *ImageFileMetadata) UnmarshalJSON(data []byte) error {
+	type plain ImageFileMetadata
+	return unmarshalImageProviderData(data, (*plain)(m))
 }
 
 // EmbeddingProviderOptions represents additional options for OpenAI embeddings.

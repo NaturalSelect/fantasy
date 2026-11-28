@@ -288,15 +288,40 @@ func TestImageModel_InvalidArguments(t *testing.T) {
 		require.Empty(t, request.path)
 	})
 	for field, opts := range map[string]*ImageProviderOptions{
-		"person_generation": {PersonGeneration: new("allow_adult")},
-		"output_mime_type":  {OutputMIMEType: new("image/jpeg")},
+		"person_generation":          {PersonGeneration: new("allow_adult")},
+		"output_mime_type":           {OutputMIMEType: new("image/jpeg")},
+		"output_compression_quality": {OutputCompressionQuality: new(int64(75))},
+		"prominent_people":           {ProminentPeople: new("BLOCK_PROMINENT_PEOPLE")},
 	} {
 		t.Run(field, func(t *testing.T) {
 			model, request := newGeminiImageModel(t, nil, "gemini-2.5-flash-image")
 			_, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "a cat", ProviderOptions: NewImageProviderOptions(opts)})
 			imageErr := requireImageError(t, err, "invalid argument")
-			require.Contains(t, imageErr.Message, field)
+			for _, option := range []string{"person_generation", "output_mime_type", "output_compression_quality", "prominent_people"} {
+				require.Contains(t, imageErr.Message, option)
+			}
 			require.Contains(t, imageErr.Message, "Vertex")
+			require.Empty(t, request.path)
+		})
+	}
+}
+
+func TestImageModel_InvalidVertexOptions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, modelID, field string
+		opts                 ImageProviderOptions
+	}{
+		{"unknown prominent people", "gemini-image", "prominent_people", ImageProviderOptions{ProminentPeople: new("ALLOW")}},
+		{"quality overflow", "gemini-image", "output_compression_quality", ImageProviderOptions{OutputCompressionQuality: new(int64(math.MaxInt32 + 1))}},
+		{"quality underflow", "gemini-image", "output_compression_quality", ImageProviderOptions{OutputCompressionQuality: new(int64(math.MinInt32 - 1))}},
+		{"negative Imagen quality", "imagen-4.0-generate-001", "output_compression_quality", ImageProviderOptions{OutputCompressionQuality: new(int64(-1))}},
+		{"excessive Imagen quality", "imagen-4.0-generate-001", "output_compression_quality", ImageProviderOptions{OutputCompressionQuality: new(int64(101))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model, request := newVertexImageModel(t, nil, tc.modelID)
+			_, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "a cat", ProviderOptions: NewImageProviderOptions(&tc.opts)})
+			require.Contains(t, requireImageError(t, err, "invalid argument").Message, tc.field)
 			require.Empty(t, request.path)
 		})
 	}
@@ -339,7 +364,7 @@ func TestImageModel_InvalidResponses(t *testing.T) {
 		require.Contains(t, message, "blocked prompt text")
 	})
 	t.Run("null generated image", func(t *testing.T) {
-		_, err := imagenImageResponse(&genai.GenerateImagesResponse{GeneratedImages: []*genai.GeneratedImage{nil}}, 1, nil)
+		_, err := imagenImageResponse(&genai.GenerateImagesResponse{GeneratedImages: []*genai.GeneratedImage{nil}}, "imagen-4.0-generate-001", 1, nil)
 		requireImageError(t, err, "invalid response")
 	})
 }
@@ -384,8 +409,55 @@ func TestImageModel_ResourceNamesAndMIME(t *testing.T) {
 			require.True(t, strings.HasSuffix(request.path, tc.id+tc.method), request.path)
 			require.Len(t, response.Images, 1)
 			require.Equal(t, "image/jpeg", response.Images[0].MediaType)
+			require.Equal(t, tc.id, response.Model)
+			require.Nil(t, response.ProviderMetadata)
+			require.Nil(t, response.Images[0].ProviderMetadata)
 		})
 	}
+}
+
+func TestImageModel_VertexGeminiOptionsAndMetadata(t *testing.T) {
+	t.Parallel()
+	body := geminiImageResponse(map[string]any{"text": "A "}, inlineImagePart("cat"), map[string]any{"text": "cat."})
+	body["modelVersion"] = "gemini-image-001"
+	model, request := newVertexImageModel(t, body, "gemini-image")
+	response, err := model.Generate(t.Context(), fantasy.ImageCall{
+		Prompt: "a cat",
+		ProviderOptions: NewImageProviderOptions(&ImageProviderOptions{
+			OutputMIMEType: new("image/jpeg"), OutputCompressionQuality: new(int64(0)), ProminentPeople: new("ALLOW_PROMINENT_PEOPLE"),
+		}),
+	})
+	require.NoError(t, err)
+	config := request.body["generationConfig"].(map[string]any)["imageConfig"].(map[string]any)
+	require.Equal(t, "ALLOW_PROMINENT_PEOPLE", config["prominentPeople"])
+	require.Equal(t, map[string]any{"mimeType": "image/jpeg", "compressionQuality": float64(0)}, config["imageOutputOptions"])
+	require.Equal(t, "gemini-image-001", response.Model)
+	require.Equal(t, &ImageProviderMetadata{Text: "A cat."}, response.ProviderMetadata[Name])
+	require.Empty(t, response.Warnings)
+}
+
+func TestImageModel_ImagenOptionsAndMetadata(t *testing.T) {
+	t.Parallel()
+	prediction := imagenPrediction("two")
+	prediction["prompt"] = "Two cats in the sun."
+	model, request := newVertexImageModel(t, imagenResponse(imagenPrediction("one"), prediction), "imagen-4.0-generate-001")
+	response, err := model.Generate(t.Context(), fantasy.ImageCall{
+		Prompt: "cats", N: new(int64(2)),
+		ProviderOptions: NewImageProviderOptions(&ImageProviderOptions{
+			OutputMIMEType: new("image/jpeg"), OutputCompressionQuality: new(int64(100)), ProminentPeople: new("BLOCK_PROMINENT_PEOPLE"),
+		}),
+	})
+	require.NoError(t, err)
+	parameters := request.body["parameters"].(map[string]any)
+	require.Equal(t, map[string]any{"mimeType": "image/jpeg", "compressionQuality": float64(100)}, parameters["outputOptions"])
+	require.NotContains(t, parameters, "prominentPeople")
+	require.Equal(t, []fantasy.CallWarning{{Type: fantasy.CallWarningTypeUnsupportedSetting, Setting: "prominent_people", Message: "only supported by Gemini image models"}}, response.Warnings)
+	require.Equal(t, "imagen-4.0-generate-001", response.Model)
+	require.Nil(t, response.ProviderMetadata)
+	require.Len(t, response.Images, 2)
+	require.Nil(t, response.Images[0].ProviderMetadata)
+	require.Equal(t, []byte("two"), response.Images[1].Data)
+	require.Equal(t, &ImageFileMetadata{EnhancedPrompt: "Two cats in the sun."}, response.Images[1].ProviderMetadata[Name])
 }
 
 func TestImageModel_Seed(t *testing.T) {

@@ -38,6 +38,7 @@ func TestDecisionCall_JSON(t *testing.T) {
 
 	want := validDecisionCall()
 	want.Input = append(want.Input, FilePart{MediaType: "image/png", Data: []byte{42}})
+	want.Input = append(want.Input, FileURLPart{URL: "gs://bucket/cat.png", MediaType: "image/png"})
 	want.ProviderOptions = ProviderOptions{"test": new(roundTripProviderData("options"))}
 	want.Questions["likely"] = NoulQuestion{
 		Instructions:     String("likely?"),

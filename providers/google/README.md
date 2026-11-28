@@ -16,14 +16,18 @@ Decisions are available only on the Gemini Developer API and always use
 version. Other Gemini requests use `v1beta` unless that variable is set.
 
 Combine text, images, audio, video and documents in `DecisionCall.Input`.
-For each `fantasy.FilePart`, set `Data` to the file bytes and `MediaType` to
-its MIME type. The provider sends inline data only; URI and Files API references
-are not supported yet. The [Decisions API guide](https://ai.google.dev/gemini-api/docs/decisions-api)
+Use `fantasy.FilePart` with `Data` and `MediaType` to send inline bytes. The
+[Decisions API guide](https://ai.google.dev/gemini-api/docs/decisions-api)
 limits inline data to 100 MB per request, or 50 MB for PDFs. The provider does
 not enforce these sizes locally.
 
-Set `FilePart.ProviderOptions` with `google.NewProviderFileOptions` to request
-processing for that file:
+Use `fantasy.FileURLPart` with an absolute `URL` and a `MediaType` to send `uri`
+instead of `data` on the matching image, audio, video or document block. The service
+decides which URLs it accepts. Pass the full URI returned by the Files API;
+a relative resource name such as `files/abc` is rejected locally.
+
+Set `ProviderOptions` on either file part with `google.NewProviderFileOptions`
+to request processing for that file:
 
 | Input | `google.ProviderFileOptions` fields |
 | --- | --- |
@@ -36,8 +40,8 @@ processing for that file:
 The provider accepts `low`, `medium`, `high` and `ultra_high` for `Resolution`.
 The SDK exposes this field on documents too, but the Decisions guide documents
 resolution controls for images and video, with `ultra_high` for images only.
-A non-empty `FilePart.Filename` sets the video block's `name`; filenames on
-other input kinds are ignored. Google options on text parts are ignored with
+A non-empty `Filename` on either file part sets the video block's `name`.
+Other input kinds ignore filenames. Google options on text parts are ignored with
 an `unsupported-setting` warning.
 
 ## Vertex
@@ -95,6 +99,24 @@ find your credentials.
 gcloud auth application-default login
 ```
 
+## Images
+
+Set `google.ImageProviderOptions` with `google.NewImageProviderOptions`.
+On Vertex AI, `OutputCompressionQuality` controls JPEG output quality;
+[Imagen accepts 0–100](https://cloud.google.com/vertex-ai/generative-ai/docs/image/generate-images).
+`ProminentPeople` accepts `ALLOW_PROMINENT_PEOPLE` or `BLOCK_PROMINENT_PEOPLE`
+for native Gemini image models on Vertex. Imagen ignores it with an
+`unsupported-setting` warning. The Gemini Developer API rejects both options.
+
+`ImageResponse.Model` contains the reported model version, or the requested ID
+when none is reported. If Gemini returns text with the images,
+`response.ProviderMetadata[google.Name]` holds a `*google.ImageProviderMetadata`
+with that text in `Text`. If Imagen returns a rewritten prompt, the corresponding
+image's `ProviderMetadata[google.Name]` holds a `*google.ImageFileMetadata`
+with the prompt in `EnhancedPrompt`.
+
+The genai SDK deprecates `GenerateImages` and `EditImage`: they will be removed in the next major release, not before Jan. 1 2027. Imagen support may change on an SDK upgrade.
+
 ## Embeddings
 
 The provider implements `fantasy.EmbeddingModelProvider` on both the Gemini API
@@ -147,6 +169,13 @@ input := fantasy.EmbeddingInput{Parts: []fantasy.MessagePart{
 	fantasy.FilePart{Data: png, MediaType: "image/png"},
 }}
 ```
+
+To reference a file instead of sending its bytes, use `fantasy.FileURLPart`.
+On the Developer API and Vertex content routes, the absolute `URL` and `MediaType` map to
+`fileData.fileUri` and `fileData.mimeType`. The service decides which URLs it
+accepts. Pass the full Files API URI, not a relative name such as `files/abc`,
+which is rejected locally. `Filename` is not sent: `displayName` is only used
+with server-side tools.
 
 The provider forwards `TaskType` and `Title` as is. The service may ignore or
 reject them for models that do not support them. For `gemini-embedding-001`,

@@ -175,8 +175,12 @@ func decisionInput(parts []fantasy.MessagePart) (decisions.Input, []fantasy.Call
 			contents = append(contents, decisions.NewDecisionInputContent(gi.TextContent{Text: text.Text}))
 			continue
 		}
-		file, ok := fantasy.AsMessagePart[fantasy.FilePart](part)
-		if !ok {
+		var file decisionFile
+		if f, ok := fantasy.AsMessagePart[fantasy.FilePart](part); ok {
+			file = decisionFile{mediaType: f.MediaType, filename: f.Filename, options: f.ProviderOptions, data: f.Data}
+		} else if u, ok := fantasy.AsMessagePart[fantasy.FileURLPart](part); ok {
+			file = decisionFile{mediaType: u.MediaType, filename: u.Filename, options: u.ProviderOptions, uri: &u.URL}
+		} else {
 			return decisions.Input{}, nil, invalidDecisionArgument("input part %d: unsupported part type", i)
 		}
 		content, err := decisionFileContent(i, file)

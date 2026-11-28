@@ -59,7 +59,10 @@ func invalidArgument(format string, args ...any) error {
 
 // ImageResponse represents a response from an image generation model.
 type ImageResponse struct {
-	Images   []FileContent `json:"images"`
+	Images []FileContent `json:"images"`
+	// Model is the model that produced the images, or the requested model when
+	// the provider does not report one.
+	Model    string        `json:"model"`
 	Warnings []CallWarning `json:"warnings"`
 	Usage    Usage         `json:"usage"`
 
@@ -70,6 +73,7 @@ type ImageResponse struct {
 func (r *ImageResponse) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		Images           []FileContent   `json:"images"`
+		Model            string          `json:"model"`
 		Usage            Usage           `json:"usage"`
 		Warnings         rawWarnings     `json:"warnings"`
 		ProviderMetadata rawProviderData `json:"provider_metadata"`
@@ -85,7 +89,7 @@ func (r *ImageResponse) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
-	*r = ImageResponse{Images: wire.Images, Usage: wire.Usage, Warnings: warnings, ProviderMetadata: metadata}
+	*r = ImageResponse{Images: wire.Images, Model: wire.Model, Usage: wire.Usage, Warnings: warnings, ProviderMetadata: metadata}
 	return nil
 }
 

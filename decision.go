@@ -167,7 +167,7 @@ type DecisionCall struct {
 	// Input is the shared context for all questions. It accepts TextPart and
 	// FilePart values with any well-formed media type. Each provider decides which
 	// types it supports: Gemini accepts images, audio, video and documents;
-	// TypeSafe accepts PNG and JPEG images.
+	// TypeSafe accepts PNG and JPEG images. Only Gemini currently supports FileURLPart.
 	Input []MessagePart `json:"input"`
 	// Questions are keyed by a name of your choice, which keys the answers too.
 	Questions map[string]Question `json:"questions"`
@@ -227,7 +227,16 @@ func validateDecisionInputPart(part MessagePart) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("unsupported part type %q, use text or file parts", part.GetType())
+	if file, ok := AsMessagePart[FileURLPart](part); ok {
+		if err := file.validateURL(); err != nil {
+			return err
+		}
+		if _, _, err := mime.ParseMediaType(file.MediaType); err != nil {
+			return fmt.Errorf("invalid media type %q: %w", file.MediaType, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("unsupported part type %q, use text, file or file URL parts", part.GetType())
 }
 
 func validateQuestion(question Question) error {

@@ -70,8 +70,19 @@ func (m *imageModel) Generate(ctx context.Context, call fantasy.ImageCall) (*fan
 	if err != nil {
 		return nil, err
 	}
-	if m.client.ClientConfig().Backend != genai.BackendVertexAI && (options.PersonGeneration != nil || options.OutputMIMEType != nil) {
-		return nil, &fantasy.Error{Title: "invalid argument", Message: "person_generation and output_mime_type are only supported on Vertex AI"}
+	if m.client.ClientConfig().Backend != genai.BackendVertexAI && (options.PersonGeneration != nil || options.OutputMIMEType != nil ||
+		options.OutputCompressionQuality != nil || options.ProminentPeople != nil) {
+		return nil, &fantasy.Error{Title: "invalid argument", Message: "person_generation, output_mime_type, output_compression_quality and prominent_people are only supported on Vertex AI"}
+	}
+	if q := options.OutputCompressionQuality; q != nil && (*q < math.MinInt32 || *q > math.MaxInt32) {
+		return nil, &fantasy.Error{Title: "invalid argument", Message: "output_compression_quality must fit in a signed 32-bit integer"}
+	}
+	if options.ProminentPeople != nil {
+		switch genai.ProminentPeople(*options.ProminentPeople) {
+		case genai.ProminentPeopleAllowProminentPeople, genai.ProminentPeopleBlockProminentPeople:
+		default:
+			return nil, &fantasy.Error{Title: "invalid argument", Message: "prominent_people must be ALLOW_PROMINENT_PEOPLE or BLOCK_PROMINENT_PEOPLE"}
+		}
 	}
 	ctx = withImageCallUA(ctx, call)
 
@@ -115,6 +126,10 @@ func (m *imageModel) generateWithImagen(ctx context.Context, call fantasy.ImageC
 		warnings = append(warnings, unsupportedSettingWarning("size", "use aspect_ratio and the image_size option instead"))
 	}
 
+	if opts.ProminentPeople != nil {
+		warnings = append(warnings, unsupportedSettingWarning("prominent_people", "only supported by Gemini image models"))
+	}
+
 	// NOTE: The SDK defaults to four images when NumberOfImages is unset.
 	config := &genai.GenerateImagesConfig{
 		NumberOfImages:   1,
@@ -146,6 +161,12 @@ func (m *imageModel) generateWithImagen(ctx context.Context, call fantasy.ImageC
 	if opts.OutputMIMEType != nil {
 		config.OutputMIMEType = *opts.OutputMIMEType
 	}
+	if q := opts.OutputCompressionQuality; q != nil {
+		if *q < 0 || *q > 100 {
+			return nil, &fantasy.Error{Title: "invalid argument", Message: "Imagen output_compression_quality must be between 0 and 100"}
+		}
+		config.OutputCompressionQuality = new(int32(*q))
+	}
 	if opts.NegativePrompt != nil {
 		config.NegativePrompt = *opts.NegativePrompt
 	}
@@ -162,10 +183,10 @@ func (m *imageModel) generateWithImagen(ctx context.Context, call fantasy.ImageC
 		return nil, errorResponse.toProviderErr(err)
 	}
 
-	return imagenImageResponse(response, config.NumberOfImages, warnings)
+	return imagenImageResponse(response, m.modelID, config.NumberOfImages, warnings)
 }
 
-func imagenImageResponse(response *genai.GenerateImagesResponse, requested int32, warnings []fantasy.CallWarning) (*fantasy.ImageResponse, error) {
+func imagenImageResponse(response *genai.GenerateImagesResponse, modelID string, requested int32, warnings []fantasy.CallWarning) (*fantasy.ImageResponse, error) {
 	if response == nil {
 		return nil, &fantasy.Error{Title: "invalid response", Message: "missing Imagen response"}
 	}
@@ -179,6 +200,9 @@ func imagenImageResponse(response *genai.GenerateImagesResponse, requested int32
 		if img := generated.Image; img != nil && len(img.ImageBytes) > 0 {
 			file, err := imageFile(img.ImageBytes, img.MIMEType)
 			if err == nil {
+				if generated.EnhancedPrompt != "" {
+					file.ProviderMetadata = fantasy.ProviderMetadata{Name: &ImageFileMetadata{EnhancedPrompt: generated.EnhancedPrompt}}
+				}
 				images = append(images, file)
 				continue
 			}
@@ -200,7 +224,7 @@ func imagenImageResponse(response *genai.GenerateImagesResponse, requested int32
 		})
 	}
 
-	return &fantasy.ImageResponse{Images: images, Warnings: warnings}, nil
+	return &fantasy.ImageResponse{Model: modelID, Images: images, Warnings: warnings}, nil
 }
 
 func noImageError(reasons []string) error {
@@ -266,6 +290,12 @@ func (m *imageModel) generateWithGemini(ctx context.Context, call fantasy.ImageC
 	if opts.OutputMIMEType != nil {
 		imageConfig.OutputMIMEType = *opts.OutputMIMEType
 	}
+	if q := opts.OutputCompressionQuality; q != nil {
+		imageConfig.OutputCompressionQuality = new(int32(*q))
+	}
+	if opts.ProminentPeople != nil {
+		imageConfig.ProminentPeople = genai.ProminentPeople(*opts.ProminentPeople)
+	}
 	config := &genai.GenerateContentConfig{
 		ResponseModalities: []string{string(genai.ModalityText), string(genai.ModalityImage)},
 		ImageConfig:        imageConfig,
@@ -329,7 +359,10 @@ func (m *imageModel) generateWithGemini(ctx context.Context, call fantasy.ImageC
 		return nil, noImageError(reasons)
 	}
 
-	imageResponse := &fantasy.ImageResponse{Images: images, Warnings: warnings}
+	imageResponse := &fantasy.ImageResponse{Model: cmp.Or(response.ModelVersion, m.modelID), Images: images, Warnings: warnings}
+	if text.Len() > 0 {
+		imageResponse.ProviderMetadata = fantasy.ProviderMetadata{Name: &ImageProviderMetadata{Text: text.String()}}
+	}
 	if response.UsageMetadata != nil {
 		imageResponse.Usage = languageModel{providerOptions: options{backend: m.client.ClientConfig().Backend}}.mapUsage(response.UsageMetadata)
 	}

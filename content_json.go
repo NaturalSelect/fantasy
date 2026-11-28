@@ -648,6 +648,58 @@ func (f *FilePart) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// MarshalJSON implements json.Marshaler for FileURLPart.
+func (f FileURLPart) MarshalJSON() ([]byte, error) {
+	dataBytes, err := json.Marshal(struct {
+		URL             string          `json:"url"`
+		MediaType       string          `json:"media_type"`
+		Filename        string          `json:"filename"`
+		ProviderOptions ProviderOptions `json:"provider_options,omitempty"`
+	}{
+		URL:             f.URL,
+		MediaType:       f.MediaType,
+		Filename:        f.Filename,
+		ProviderOptions: f.ProviderOptions,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return json.Marshal(messagePartJSON{
+		Type: string(ContentTypeFileURL),
+		Data: json.RawMessage(dataBytes),
+	})
+}
+
+// UnmarshalJSON implements json.Unmarshaler for FileURLPart.
+func (f *FileURLPart) UnmarshalJSON(data []byte) error {
+	var mpj messagePartJSON
+	if err := json.Unmarshal(data, &mpj); err != nil {
+		return err
+	}
+
+	var aux struct {
+		URL             string                     `json:"url"`
+		MediaType       string                     `json:"media_type"`
+		Filename        string                     `json:"filename"`
+		ProviderOptions map[string]json.RawMessage `json:"provider_options,omitempty"`
+	}
+	if err := json.Unmarshal(mpj.Data, &aux); err != nil {
+		return err
+	}
+
+	part := FileURLPart{URL: aux.URL, MediaType: aux.MediaType, Filename: aux.Filename}
+	if len(aux.ProviderOptions) > 0 {
+		options, err := UnmarshalProviderOptions(aux.ProviderOptions)
+		if err != nil {
+			return err
+		}
+		part.ProviderOptions = options
+	}
+	*f = part
+	return nil
+}
+
 // MarshalJSON implements json.Marshaler for ToolCallPart.
 func (t ToolCallPart) MarshalJSON() ([]byte, error) {
 	dataBytes, err := json.Marshal(struct {
@@ -993,6 +1045,12 @@ func UnmarshalMessagePart(data []byte) (MessagePart, error) {
 		return part, nil
 	case ContentTypeFile:
 		var part FilePart
+		if err := part.UnmarshalJSON(data); err != nil {
+			return nil, err
+		}
+		return part, nil
+	case ContentTypeFileURL:
+		var part FileURLPart
 		if err := part.UnmarshalJSON(data); err != nil {
 			return nil, err
 		}

@@ -273,6 +273,46 @@ func TestImageModel_Generate_InvalidCalls(t *testing.T) {
 	}
 }
 
+func TestImageModel_InputFidelity(t *testing.T) {
+	t.Parallel()
+	files := []fantasy.FilePart{{Data: []byte("cat"), MediaType: "image/png"}}
+	t.Run("edit", func(t *testing.T) {
+		model, request := newImageTestModel(t, imageResponse([]byte("image")))
+		response, err := model.Generate(t.Context(), fantasy.ImageCall{
+			Prompt: "add a hat", Files: files,
+			ProviderOptions: NewImageProviderOptions(&ImageProviderOptions{InputFidelity: new("high")}),
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{"high"}, request.multipartForm(t).Value["input_fidelity"])
+		require.Empty(t, response.Warnings)
+	})
+	t.Run("generate", func(t *testing.T) {
+		model, request := newImageTestModel(t, imageResponse([]byte("image")))
+		response, err := model.Generate(t.Context(), fantasy.ImageCall{
+			Prompt:          "a cat",
+			ProviderOptions: NewImageProviderOptions(&ImageProviderOptions{InputFidelity: new("low")}),
+		})
+		require.NoError(t, err)
+		require.NotContains(t, request.jsonBody(t), "input_fidelity")
+		require.Len(t, response.Warnings, 1)
+		require.Equal(t, fantasy.CallWarningTypeUnsupportedSetting, response.Warnings[0].Type)
+		require.Equal(t, "input_fidelity", response.Warnings[0].Setting)
+		require.Contains(t, response.Warnings[0].Message, "only used when editing images")
+	})
+	t.Run("invalid", func(t *testing.T) {
+		model, request := newImageTestModel(t, imageResponse([]byte("image")))
+		_, err := model.Generate(t.Context(), fantasy.ImageCall{
+			Prompt: "add a hat", Files: files,
+			ProviderOptions: NewImageProviderOptions(&ImageProviderOptions{InputFidelity: new("auto")}),
+		})
+		var argErr *fantasy.Error
+		require.ErrorAs(t, err, &argErr)
+		require.Equal(t, "invalid argument", argErr.Title)
+		require.Contains(t, argErr.Message, "input_fidelity")
+		require.Empty(t, request.path)
+	})
+}
+
 func TestImageModel_DallE3Count(t *testing.T) {
 	p, request := newImageTestProvider(t, imageResponse([]byte("image")))
 	model, err := p.ImageModel(t.Context(), "dall-e-3")
@@ -338,6 +378,64 @@ func TestImageModel_Generate_ResponseData(t *testing.T) {
 		require.Equal(t, "image/jpeg", response.Images[0].MediaType)
 		require.Equal(t, "image/png", response.Images[1].MediaType)
 	})
+}
+
+func TestImageModel_ResponseMetadata(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		data json.RawMessage
+		want ImageProviderMetadata
+	}{
+		{
+			name: "image settings and token details",
+			data: json.RawMessage(`{
+				"created":1700000000,"data":[{"b64_json":"Y2F0"}],
+				"background":"opaque","output_format":"webp","quality":"low","size":"1024x1024",
+				"usage":{"input_tokens":7,"output_tokens":8,"total_tokens":15,
+					"input_tokens_details":{"image_tokens":0,"text_tokens":7},
+					"output_tokens_details":{"image_tokens":8,"text_tokens":0}}}`),
+			want: ImageProviderMetadata{
+				Created: 1700000000, Background: "opaque", OutputFormat: "webp", Quality: "low", Size: "1024x1024",
+				InputImageTokens: new(int64(0)), InputTextTokens: new(int64(7)),
+				OutputImageTokens: new(int64(8)), OutputTextTokens: new(int64(0)),
+			},
+		},
+		{
+			name: "absent details",
+			data: json.RawMessage(`{"data":[{"b64_json":"Y2F0"}],"size":"1024x1024",
+				"usage":{"input_tokens":7,"output_tokens":8,"total_tokens":15}}`),
+			want: ImageProviderMetadata{Size: "1024x1024"},
+		},
+		{
+			name: "only an explicit zero",
+			data: json.RawMessage(`{"data":[{"b64_json":"Y2F0"}],
+				"usage":{"input_tokens_details":{"image_tokens":null},"output_tokens_details":{"text_tokens":0}}}`),
+			want: ImageProviderMetadata{OutputTextTokens: new(int64(0))},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			model, _ := newImageTestModel(t, tt.data)
+			response, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "a cat"})
+			require.NoError(t, err)
+			require.Equal(t, fantasy.ProviderMetadata{Name: &tt.want}, response.ProviderMetadata)
+		})
+	}
+}
+
+func TestImageModel_RevisedPrompt(t *testing.T) {
+	t.Parallel()
+	p, _ := newImageTestProvider(t, json.RawMessage(`{"data":[
+		{"b64_json":"Y2F0"},{"b64_json":"ZG9n","revised_prompt":"a sleepy dog"}]}`))
+	model, err := p.ImageModel(t.Context(), "dall-e-3")
+	require.NoError(t, err)
+	response, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "pets"})
+	require.NoError(t, err)
+	require.Nil(t, response.ProviderMetadata)
+	require.Len(t, response.Images, 2)
+	require.Nil(t, response.Images[0].ProviderMetadata)
+	require.Equal(t, fantasy.ProviderMetadata{Name: &ImageFileMetadata{RevisedPrompt: "a sleepy dog"}}, response.Images[1].ProviderMetadata)
+	require.Equal(t, "dall-e-3", response.Model)
 }
 
 func TestImageModel_Generate_Edit(t *testing.T) {
