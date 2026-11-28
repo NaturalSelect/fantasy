@@ -2,9 +2,11 @@ package typesafe
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"charm.land/fantasy"
@@ -58,7 +60,7 @@ func TestDecide_ValidationBeforeSending(t *testing.T) {
 				Questions: map[string]fantasy.Question{"q": fantasy.NoulQuestion{}},
 			},
 			wantTitle: "invalid argument",
-			want:      `image type "image/webp" is not supported`,
+			want:      `input part 0: TypeSafe accepts only PNG and JPEG files, got "image/webp"`,
 		},
 		{
 			name:      "custom question type",
@@ -106,6 +108,119 @@ func TestDecide_ValidationBeforeSending(t *testing.T) {
 			require.Zero(t, server.count(), "no request may be sent")
 		})
 	}
+}
+
+func requireInvalidCall(t *testing.T, call fantasy.DecisionCall, messages ...string) {
+	t.Helper()
+	model, server := newTestModel(t, answerAll)
+	_, err := model.Decide(t.Context(), call)
+	var invalid *fantasy.Error
+	require.ErrorAs(t, err, &invalid)
+	require.Equal(t, "invalid argument", invalid.Title)
+	require.Zero(t, server.count())
+	for _, message := range messages {
+		require.Contains(t, invalid.Message, message)
+	}
+}
+
+func TestDecide_UnsupportedFiles(t *testing.T) {
+	for _, media := range []string{"audio/wav", "application/pdf"} {
+		t.Run(media, func(t *testing.T) {
+			call := noulCall()
+			call.Input = append(call.Input, fantasy.FilePart{Data: []byte("file"), MediaType: media})
+			requireInvalidCall(t, call, "input part 1", media, "PNG and JPEG")
+		})
+	}
+}
+
+func nested(depth int) json.RawMessage {
+	return json.RawMessage(strings.Repeat("[", depth) + "0" + strings.Repeat("]", depth))
+}
+
+func TestDecide_StructuredValueLimits(t *testing.T) {
+	for name, value := range map[string]json.RawMessage{"depth": nested(65), "number": []byte(`[1e400]`), "scalar": []byte(`true`)} {
+		t.Run(name, func(t *testing.T) {
+			requireInvalidCall(t, imageCall(BoxQuestion{Instructions: fantasy.JSONText(value)}))
+			requireInvalidCall(t, textCall(map[string]fantasy.Question{"q": fantasy.NoulQuestion{TrueDescription: fantasy.JSONText(value)}}))
+		})
+	}
+	model, server := newTestModel(t, answerAll)
+	_, err := model.Decide(t.Context(), textCall(map[string]fantasy.Question{"q": fantasy.NoulQuestion{Instructions: fantasy.JSONText(nested(64))}}))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"type":"noul","instructions":`+string(nested(64))+`}`, server.last(t).question(t, "q"))
+}
+
+func TestDecide_UploadLimits(t *testing.T) {
+	image := fantasy.FilePart{MediaType: "image/jpeg", Data: make([]byte, 16<<20+1)}
+	call := noulCall()
+	call.Input = append(call.Input, image)
+	requireInvalidCall(t, call, "16 MiB", "TypeSafe")
+	image.Data = image.Data[:16<<20]
+	other := fantasy.FilePart{MediaType: "image/png", Data: make([]byte, 16<<20)}
+	other.Data[0] = 1
+	call.Input = []fantasy.MessagePart{image, other}
+	requireInvalidCall(t, call, "32 MiB", "TypeSafe")
+}
+
+func TestDecide_InvalidStructuredState(t *testing.T) {
+	for _, raw := range []string{"not JSON", `{} []`, `"hello"`, "42", "true", "null", string(nested(65)), `[1e400]`} {
+		call := noulCall()
+		call.Input = []fantasy.MessagePart{fantasy.TextPart{Text: raw}}
+		call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{StructuredState: new(true)})
+		requireInvalidCall(t, call, "state")
+	}
+	call := noulCall()
+	call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{StructuredState: new(true)})
+	call.Input = []fantasy.MessagePart{fantasy.TextPart{Text: "{}"}, fantasy.TextPart{Text: "[]"}}
+	requireInvalidCall(t, call, "one TextPart")
+	call.Input[1] = pngPart("image")
+	requireInvalidCall(t, call, "Assets")
+	call.Input[1] = fantasy.FilePart{}
+	requireInvalidCall(t, call, "Assets")
+}
+
+func TestDecide_InvalidAssets(t *testing.T) {
+	for _, tc := range []struct {
+		assets map[string]fantasy.FilePart
+		want   string
+	}{
+		{map[string]fantasy.FilePart{"missing": pngPart("x")}, "not referenced"},
+		{map[string]fantasy.FilePart{"": pngPart("x")}, "empty"},
+		{map[string]fantasy.FilePart{"\xff": pngPart("x")}, "UTF-8"},
+		{map[string]fantasy.FilePart{"ell": pngPart("x"), "hello": pngPart("y")}, "substring"},
+		{map[string]fantasy.FilePart{strings.Repeat("é", 513): pngPart("x")}, "1024"},
+		{map[string]fantasy.FilePart{"hello": {Data: []byte("sound"), MediaType: "audio/wav"}}, "audio/wav"},
+		{map[string]fantasy.FilePart{"hello": pngPart("")}, "no data"},
+	} {
+		call := noulCall()
+		call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{Assets: tc.assets})
+		requireInvalidCall(t, call, tc.want)
+	}
+}
+
+func TestDecide_AssetInFinalState(t *testing.T) {
+	call := noulCall()
+	call.Input = []fantasy.MessagePart{fantasy.TextPart{Text: "before"}, pngPart("input"), fantasy.TextPart{Text: "after"}}
+	call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{Assets: map[string]fantasy.FilePart{"before\n\n\n\nafter": pngPart("named")}})
+	requireInvalidCall(t, call, "not referenced")
+}
+
+func TestDecide_ReferenceBytes(t *testing.T) {
+	assets := map[string]fantasy.FilePart{}
+	var keys []string
+	for i := range 64 {
+		key := fmt.Sprintf("%02d%s", i, strings.Repeat("x", 1022))
+		assets[key] = pngPart("x")
+		keys = append(keys, key)
+	}
+	call := noulCall()
+	call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{Assets: assets})
+	call.Input = []fantasy.MessagePart{fantasy.TextPart{Text: strings.Join(keys, " ")}}
+	model, _ := newTestModel(t, answerAll)
+	_, err := model.Decide(t.Context(), call)
+	require.NoError(t, err)
+	call.Input = append(call.Input, pngPart("another"))
+	requireInvalidCall(t, call, "65536")
 }
 
 func TestDecide_Canceled(t *testing.T) {

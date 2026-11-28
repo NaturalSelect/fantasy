@@ -2,7 +2,7 @@ package typesafe
 
 import (
 	"encoding/json"
-	"reflect"
+	"encoding/json/jsontext"
 
 	"charm.land/fantasy"
 )
@@ -11,24 +11,17 @@ import (
 // specific to TypeSafe and not supported by jev-1.13.0.
 const QuestionTypeBox fantasy.QuestionType = "box"
 
-// BoxQuestion asks the model to locate something in an input image. The input
-// must contain at least one image. Read the answer with
-// fantasy.AsAnswer[BoxAnswer].
+// BoxQuestion locates something in an image from Input or Assets. Read the answer with fantasy.AsAnswer[BoxAnswer].
 type BoxQuestion struct {
 	Instructions fantasy.Text `json:"instructions"`
 }
 
 type boxQuestionJSON struct {
-	Instructions *string `json:"instructions"`
+	Instructions json.RawMessage `json:"instructions"`
 }
 
-func (q BoxQuestion) instructions() (*string, error) {
-	v := reflect.ValueOf(q.Instructions)
-	if !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
-		return nil, nil
-	}
-	s, err := q.Instructions.DecisionText()
-	return &s, err
+func (q BoxQuestion) instructions() (json.RawMessage, error) {
+	return renderEntry(q.Instructions, 0)
 }
 
 func (q BoxQuestion) MarshalJSON() ([]byte, error) {
@@ -44,9 +37,17 @@ func (q *BoxQuestion) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
 	}
-	q.Instructions = nil
-	if v.Instructions != nil {
-		q.Instructions = fantasy.String(*v.Instructions)
+	switch jsontext.Value(v.Instructions).Kind() {
+	case 0, 'n':
+		q.Instructions = nil
+	case '{', '[':
+		q.Instructions = fantasy.JSONText(v.Instructions)
+	default:
+		var text string
+		if err := json.Unmarshal(v.Instructions, &text); err != nil {
+			return err
+		}
+		q.Instructions = fantasy.String(text)
 	}
 	return nil
 }

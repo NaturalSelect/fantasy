@@ -466,6 +466,8 @@ func TestEmbeddingModel_InvalidArguments(t *testing.T) {
 			options *EmbeddingProviderOptions
 			message string
 		}{
+			"auto truncate true":          {&EmbeddingProviderOptions{AutoTruncate: new(true)}, "auto_truncate"},
+			"auto truncate false":         {&EmbeddingProviderOptions{AutoTruncate: new(false)}, "auto_truncate"},
 			"document ocr true":           {&EmbeddingProviderOptions{DocumentOCR: new(true)}, "document_ocr"},
 			"document ocr false":          {&EmbeddingProviderOptions{DocumentOCR: new(false)}, "document_ocr"},
 			"audio track extraction true": {&EmbeddingProviderOptions{AudioTrackExtraction: new(true)}, "audio_track_extraction"},
@@ -719,7 +721,9 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 		require.Equal(t, "text-embedding-005", response.Model)
 		// NOTE: The predict response has no usage metadata, only a token count per input.
 		require.Equal(t, fantasy.Usage{InputTokens: 7, TotalTokens: 7}, response.Usage)
-		require.Nil(t, response.ProviderMetadata)
+		require.Equal(t, &EmbeddingProviderMetadata{Inputs: []EmbeddingInputStatistics{
+			{TokenCount: new(int64(3))}, {TokenCount: new(int64(4))},
+		}}, response.ProviderMetadata[Name])
 	})
 
 	t.Run("should leave usage empty when any input lacks statistics", func(t *testing.T) {
@@ -733,6 +737,7 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 		require.NoError(t, err)
 
 		require.Equal(t, fantasy.Usage{}, response.Usage)
+		require.Equal(t, &EmbeddingProviderMetadata{Inputs: []EmbeddingInputStatistics{{TokenCount: new(int64(5))}, {}}}, response.ProviderMetadata[Name])
 	})
 
 	t.Run("truncation without a token count", func(t *testing.T) {
@@ -745,6 +750,7 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 		require.Equal(t, fantasy.Usage{}, response.Usage)
 		require.Len(t, response.Warnings, 1)
 		require.Contains(t, response.Warnings[0].Message, "input 1 was truncated")
+		require.Equal(t, &EmbeddingProviderMetadata{Inputs: []EmbeddingInputStatistics{{TokenCount: new(int64(5))}, {Truncated: true}}}, response.ProviderMetadata[Name])
 	})
 
 	t.Run("should leave usage empty when the predict response has no statistics", func(t *testing.T) {
@@ -756,6 +762,7 @@ func TestEmbeddingModel_Vertex(t *testing.T) {
 		require.NoError(t, err)
 
 		require.Equal(t, fantasy.Usage{}, response.Usage)
+		require.Nil(t, response.ProviderMetadata)
 	})
 
 	t.Run("should map the options of the predict endpoint", func(t *testing.T) {
@@ -934,6 +941,22 @@ func TestEmbeddingModel_NilOptions(t *testing.T) {
 	require.Len(t, response.Embeddings, 1)
 }
 
+func TestEmbeddingModel_RejectMultimodalEmbedding(t *testing.T) {
+	t.Parallel()
+	p, err := New(WithVertex("test-project", "us-central1"), WithSkipAuth(true))
+	require.NoError(t, err)
+	for _, id := range []string{"multimodalembedding@001", "publishers/google/models/multimodalembedding@001"} {
+		t.Run(id, func(t *testing.T) {
+			model, err := p.(fantasy.EmbeddingModelProvider).EmbeddingModel(t.Context(), id)
+			var unsupported *fantasy.Error
+			require.ErrorAs(t, err, &unsupported)
+			require.Equal(t, "unsupported", unsupported.Title)
+			require.Contains(t, unsupported.Message, "gemini-embedding-2")
+			require.Nil(t, model)
+		})
+	}
+}
+
 func TestEmbeddingModel_PredictRoute(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -971,11 +994,144 @@ func TestEmbeddingModel_TruncatedInputs(t *testing.T) {
 	}
 }
 
+func TestEmbeddingModel_AutoTruncate(t *testing.T) {
+	t.Setenv("GOOGLE_GENAI_API_VERSION", "v1")
+	for _, route := range []struct {
+		name, model string
+		texts       []string
+		response    any
+	}{
+		{"predict", "text-embedding-005", []string{"a"}, vertexPredictResponse(nil, []float32{1})},
+		{"embedContent", "gemini-embedding-2", []string{"a"}, map[string]any{"embedding": map[string]any{"values": []float32{1}}}},
+		{"batchEmbedContents", "gemini-embedding-2", []string{"a", "b"}, geminiEmbeddingResponse(nil, []float32{1}, []float32{2})},
+	} {
+		for _, test := range []struct {
+			name       string
+			flag       *bool
+			dimensions *int64
+		}{
+			{"default", nil, new(int64(256))},
+			{"true", new(true), new(int64(256))},
+			{"false", new(false), new(int64(256))},
+			{"false_without_config", new(false), nil},
+		} {
+			t.Run(route.name+"/"+test.name, func(t *testing.T) {
+				model, recorder := newVertexEmbeddingModel(t, http.StatusOK, route.response, route.model, WithHeaders(map[string]string{"X-Source": "preserved"}))
+				_, err := model.Embed(t.Context(), fantasy.EmbeddingCall{
+					Inputs: fantasy.TextEmbeddingInputs(route.texts...), Dimensions: test.dimensions,
+					ProviderOptions: NewEmbeddingProviderOptions(&EmbeddingProviderOptions{AutoTruncate: test.flag}),
+				})
+				require.NoError(t, err)
+				r := recorder.only(t)
+				require.Equal(t, "/v1/projects/test-project/locations/us-central1/publishers/google/models/"+route.model+":"+route.name, r.path)
+				require.Equal(t, "preserved", r.header.Get("X-Source"))
+				wantConfig := map[string]any{}
+				if test.flag != nil {
+					wantConfig["autoTruncate"] = *test.flag
+				}
+				if test.dimensions != nil {
+					wantConfig["outputDimensionality"] = float64(*test.dimensions)
+				}
+				if route.name == "predict" {
+					require.Equal(t, []any{map[string]any{"content": "a"}}, r.body["instances"])
+					require.Equal(t, wantConfig, r.body["parameters"])
+					return
+				}
+				requests := []map[string]any{r.body}
+				if route.name == "batchEmbedContents" {
+					requests = geminiRequests(t, r)
+				}
+				require.Len(t, requests, len(route.texts))
+				for i, request := range requests {
+					require.Equal(t, route.texts[i], requestParts(t, request)[0]["text"])
+					require.Equal(t, wantConfig, request["embedContentConfig"])
+				}
+			})
+		}
+	}
+}
+
+func TestEmbeddingModel_FileOptionsWarning(t *testing.T) {
+	t.Parallel()
+	opts := NewProviderFileOptions(&ProviderFileOptions{Resolution: new("high")})
+	file := embeddingFile("image/png", "image")
+	file.ProviderOptions = opts
+	text := fantasy.TextPart{Text: "a", ProviderOptions: opts}
+	for _, test := range []struct {
+		name  string
+		parts []fantasy.MessagePart
+		warn  bool
+	}{
+		{"text", []fantasy.MessagePart{text}, true},
+		{"file", []fantasy.MessagePart{&file}, true},
+		{"both", []fantasy.MessagePart{text, file}, true},
+		{"typed nil", []fantasy.MessagePart{fantasy.TextPart{Text: "a", ProviderOptions: fantasy.ProviderOptions{Name: (*ProviderFileOptions)(nil)}}}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			model, _ := newGeminiEmbeddingModel(t, http.StatusOK, geminiEmbeddingResponse(nil, []float32{1}), "gemini-embedding-2")
+			response, err := model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: []fantasy.EmbeddingInput{{Parts: test.parts}}})
+			require.NoError(t, err)
+			if !test.warn {
+				require.Empty(t, response.Warnings)
+				return
+			}
+			require.Len(t, response.Warnings, 1)
+			require.Equal(t, fantasy.CallWarningTypeUnsupportedSetting, response.Warnings[0].Type)
+			require.Contains(t, response.Warnings[0].Message, "embedding models do not read file options")
+		})
+	}
+}
+
+func TestEmbeddingModel_BillableMetadata(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		stats  map[string]any
+		inputs []EmbeddingInputStatistics
+	}{
+		{"billing only", nil, nil},
+		{"billing and statistics", map[string]any{
+			"truncated": true, "token_count": 9, "tokensDetails": []any{
+				map[string]any{"modality": "TEXT", "tokenCount": 2},
+				map[string]any{"modality": "IMAGE", "tokenCount": 3},
+				map[string]any{"modality": "TEXT", "tokenCount": 4},
+			},
+		}, []EmbeddingInputStatistics{{TokenCount: new(int64(9)), Truncated: true, Modalities: map[string]int64{"TEXT": 6, "IMAGE": 3}}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := vertexPredictResponse(nil, []float32{1})
+			body["metadata"] = map[string]any{"billableCharacterCount": 12}
+			if test.stats != nil {
+				body["predictions"].([]map[string]any)[0]["embeddings"].(map[string]any)["statistics"] = test.stats
+			}
+			model, _ := newVertexEmbeddingModel(t, http.StatusOK, body, "text-embedding-005")
+			response, err := model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs("a")})
+			require.NoError(t, err)
+			require.Equal(t, &EmbeddingProviderMetadata{BillableCharacterCount: new(int64(12)), Inputs: test.inputs}, response.ProviderMetadata[Name])
+		})
+	}
+}
+
+func TestEmbeddingProviderMetadata_JSON(t *testing.T) {
+	t.Parallel()
+	metadata := &EmbeddingProviderMetadata{BillableCharacterCount: new(int64(7)), Inputs: []EmbeddingInputStatistics{{Modalities: map[string]int64{"TEXT": 3}}, {TokenCount: new(int64(1)), Truncated: true}}}
+	data, err := json.Marshal(metadata)
+	require.NoError(t, err)
+	require.Equal(t, "google.embedding_metadata", TypeEmbeddingMetadata)
+	require.JSONEq(t, `{"type":"google.embedding_metadata","data":{"billable_character_count":7,"inputs":[{"modalities":{"TEXT":3},"truncated":false},{"token_count":1,"truncated":true}]}}`, string(data))
+	var direct EmbeddingProviderMetadata
+	require.NoError(t, json.Unmarshal(data, &direct))
+	require.Equal(t, metadata, &direct)
+	decoded, err := fantasy.UnmarshalProviderMetadata(map[string]json.RawMessage{Name: data})
+	require.NoError(t, err)
+	require.Equal(t, fantasy.ProviderMetadata{Name: metadata}, decoded)
+}
+
 func TestEmbeddingProviderOptions_JSON(t *testing.T) {
 	t.Parallel()
 
 	t.Run("direct round trip", func(t *testing.T) {
-		options := EmbeddingProviderOptions{TaskType: new(TaskTypeRetrievalDocument), Title: new("Notes"), DocumentOCR: new(true), AudioTrackExtraction: new(false)}
+		options := EmbeddingProviderOptions{TaskType: new(TaskTypeRetrievalDocument), Title: new("Notes"), DocumentOCR: new(true), AudioTrackExtraction: new(false), AutoTruncate: new(false)}
 		data, err := json.Marshal(options)
 		require.NoError(t, err)
 		var decoded EmbeddingProviderOptions
@@ -991,10 +1147,11 @@ func TestEmbeddingProviderOptions_JSON(t *testing.T) {
 			Title:                new("Notes"),
 			DocumentOCR:          new(true),
 			AudioTrackExtraction: new(false),
+			AutoTruncate:         new(false),
 		})
 		data, err := json.Marshal(options)
 		require.NoError(t, err)
-		require.JSONEq(t, `{"google":{"type":"google.embedding_options","data":{"task_type":"RETRIEVAL_DOCUMENT","title":"Notes","document_ocr":true,"audio_track_extraction":false}}}`, string(data))
+		require.JSONEq(t, `{"google":{"type":"google.embedding_options","data":{"task_type":"RETRIEVAL_DOCUMENT","title":"Notes","document_ocr":true,"audio_track_extraction":false,"auto_truncate":false}}}`, string(data))
 
 		var raw map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(data, &raw))

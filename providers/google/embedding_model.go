@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"charm.land/fantasy"
@@ -35,6 +36,9 @@ var _ fantasy.EmbeddingModelProvider = (*provider)(nil)
 func (a *provider) EmbeddingModel(ctx context.Context, modelID string) (fantasy.EmbeddingModel, error) {
 	if modelID == "" {
 		return nil, invalidEmbeddingArgument("embedding model ID is empty")
+	}
+	if strings.HasPrefix(modelName(modelID), "multimodalembedding") {
+		return nil, &fantasy.Error{Title: "unsupported", Message: "the SDK does not support the multimodalembedding request format; use gemini-embedding-2"}
 	}
 	client, err := a.newClient(ctx)
 	if err != nil {
@@ -72,6 +76,9 @@ func (m *embeddingModel) Embed(ctx context.Context, call fantasy.EmbeddingCall) 
 	// error, which would not look like an invalid argument.
 	backend := m.client.ClientConfig().Backend
 	if backend != genai.BackendVertexAI {
+		if options.AutoTruncate != nil {
+			return nil, invalidEmbeddingArgument("the auto_truncate option needs the Vertex AI backend (google.WithVertex)")
+		}
 		if options.DocumentOCR != nil {
 			return nil, invalidEmbeddingArgument("the document_ocr option needs the Vertex AI backend (google.WithVertex)")
 		}
@@ -102,6 +109,13 @@ func (m *embeddingModel) Embed(ctx context.Context, call fantasy.EmbeddingCall) 
 	config := &genai.EmbedContentConfig{
 		DocumentOcr:          options.DocumentOCR,
 		AudioTrackExtraction: options.AudioTrackExtraction,
+	}
+	if options.AutoTruncate != nil {
+		if *options.AutoTruncate {
+			config.AutoTruncate = true
+		} else {
+			config.HTTPOptions = &genai.HTTPOptions{ExtrasRequestProvider: disableEmbeddingAutoTruncate}
+		}
 	}
 	if options.TaskType != nil {
 		config.TaskType = *options.TaskType
@@ -141,7 +155,38 @@ func (m *embeddingModel) Embed(ctx context.Context, call fantasy.EmbeddingCall) 
 			}
 		}
 	}
+	for _, input := range call.Inputs {
+		if slices.ContainsFunc(input.Parts, func(part fantasy.MessagePart) bool {
+			opts, _ := part.Options()[Name].(*ProviderFileOptions)
+			return opts != nil
+		}) {
+			result.Warnings = append(result.Warnings, unsupportedSettingWarning("file_options", "embedding models do not read file options"))
+			break
+		}
+	}
 	return result, nil
+}
+
+// NOTE: genai omits false; recheck these internal body shapes when upgrading genai.
+func disableEmbeddingAutoTruncate(body map[string]any) map[string]any {
+	set := func(request map[string]any, key string) {
+		config, _ := request[key].(map[string]any)
+		if config == nil {
+			config = make(map[string]any)
+			request[key] = config
+		}
+		config["autoTruncate"] = false
+	}
+	if requests, ok := body["requests"].([]map[string]any); ok {
+		for _, request := range requests {
+			set(request, "embedContentConfig")
+		}
+	} else if body["instances"] != nil {
+		set(body, "parameters")
+	} else {
+		set(body, "embedContentConfig")
+	}
+	return body
 }
 
 func usesVertexPredict(backend genai.Backend, id string) bool {
@@ -207,6 +252,7 @@ func (m *embeddingModel) toEmbeddingResponse(response *genai.EmbedContentRespons
 
 	embeddings := make([][]float32, inputs)
 	var warnings []fantasy.CallWarning
+	var metadata EmbeddingProviderMetadata
 	var statisticsTokens int64
 	completeStatistics := true
 	for i, embedding := range response.Embeddings {
@@ -217,16 +263,32 @@ func (m *embeddingModel) toEmbeddingResponse(response *genai.EmbedContentRespons
 			return nil, invalidEmbeddingResponse("embedding %d is empty", i)
 		}
 		embeddings[i] = embedding.Values
-		if embedding.Statistics == nil {
+		stats := embedding.Statistics
+		if stats == nil {
 			completeStatistics = false
 			continue
 		}
-		if embedding.Statistics.TokenCount > 0 {
-			statisticsTokens += int64(embedding.Statistics.TokenCount)
+		if metadata.Inputs == nil {
+			metadata.Inputs = make([]EmbeddingInputStatistics, inputs)
+		}
+		input := &metadata.Inputs[i]
+		for _, detail := range stats.TokensDetails {
+			if detail == nil {
+				continue
+			}
+			if input.Modalities == nil {
+				input.Modalities = make(map[string]int64)
+			}
+			input.Modalities[string(detail.Modality)] += int64(detail.TokenCount)
+		}
+		if stats.TokenCount > 0 {
+			input.TokenCount = new(int64(stats.TokenCount))
+			statisticsTokens += *input.TokenCount
 		} else {
 			completeStatistics = false
 		}
-		if embedding.Statistics.Truncated {
+		if stats.Truncated {
+			input.Truncated = true
 			warnings = append(warnings, fantasy.CallWarning{Type: fantasy.CallWarningTypeOther, Message: fmt.Sprintf("input %d was truncated by the service", i)})
 		}
 	}
@@ -242,8 +304,16 @@ func (m *embeddingModel) toEmbeddingResponse(response *genai.EmbedContentRespons
 		usage = fantasy.Usage{InputTokens: statisticsTokens, TotalTokens: statisticsTokens}
 	}
 
+	if response.Metadata != nil {
+		metadata.BillableCharacterCount = new(int64(response.Metadata.BillableCharacterCount))
+	}
+	var providerMetadata fantasy.ProviderMetadata
+	if metadata.BillableCharacterCount != nil || metadata.Inputs != nil {
+		providerMetadata = fantasy.ProviderMetadata{Name: &metadata}
+	}
 	return &fantasy.EmbeddingResponse{
-		Embeddings: embeddings,
+		Embeddings:       embeddings,
+		ProviderMetadata: providerMetadata,
 		// NOTE: The response carries no model, so this is the requested one.
 		Model:    m.modelID,
 		Usage:    usage,

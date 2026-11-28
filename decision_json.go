@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 )
 
@@ -31,18 +32,36 @@ func decodeBuiltinAnswer[T Answer](data []byte) (Answer, error) {
 
 type decisionTextJSON struct{ Text }
 
+type structuredTextJSON struct {
+	JSON json.RawMessage `json:"json"`
+}
+
 func (t decisionTextJSON) MarshalJSON() ([]byte, error) {
 	if nilOrNilPointer(t.Text) {
 		return []byte("null"), nil
 	}
-	s, err := t.DecisionText()
-	if err != nil {
-		return nil, err
+	if structured, ok := t.Text.(StructuredText); ok {
+		value, err := structured.DecisionValue()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(structuredTextJSON{value})
 	}
-	return json.Marshal(s)
+	return RenderValue(t.Text)
 }
 
 func (t *decisionTextJSON) UnmarshalJSON(data []byte) error {
+	if jsontext.Value(data).Kind() == '{' {
+		var value structuredTextJSON
+		if err := jsonv2.Unmarshal(data, &value, jsonv2.RejectUnknownMembers(true)); err != nil {
+			return err
+		}
+		if value.JSON == nil {
+			return errors.New("structured text must contain a json member")
+		}
+		t.Text = JSONText(value.JSON)
+		return nil
+	}
 	var value *String
 	if err := json.Unmarshal(data, &value); err != nil {
 		return err

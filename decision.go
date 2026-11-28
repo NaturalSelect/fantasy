@@ -6,18 +6,26 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"mime"
 	"reflect"
 	"slices"
-	"strings"
 	"unicode/utf8"
 )
 
 // Text is descriptive text sent to a decision model, such as instructions or
 // an option description. Use String for plain text, or any type that can
 // render itself as text.
-// NOTE: DecisionText must be deterministic because it may be called more than once per decision call.
+// NOTE: DecisionText and DecisionValue must be deterministic because a call may render them repeatedly.
 type Text interface {
 	DecisionText() (string, error)
+}
+
+// StructuredText is Text with a JSON form. Providers that accept structured
+// values, such as TypeSafe, send DecisionValue; the others send DecisionText.
+// Custom implementations round-trip through decision JSON as JSONText.
+type StructuredText interface {
+	Text
+	DecisionValue() (json.RawMessage, error)
 }
 
 // String is plain text that implements Text.
@@ -34,8 +42,7 @@ func TextOf[S ~string](s S) String {
 	return String(s)
 }
 
-// JSONText renders v as compact JSON when the text is needed. Marshal errors
-// surface from DecisionText.
+// JSONText renders v as compact JSON. Marshal errors surface from DecisionText and DecisionValue.
 func JSONText(v any) Text {
 	return jsonText{value: v}
 }
@@ -45,11 +52,16 @@ type jsonText struct {
 }
 
 func (j jsonText) DecisionText() (string, error) {
+	data, err := j.DecisionValue()
+	return string(data), err
+}
+
+func (j jsonText) DecisionValue() (json.RawMessage, error) {
 	data, err := json.Marshal(j.value)
 	if err != nil {
-		return "", fmt.Errorf("marshal text as json: %w", err)
+		return nil, fmt.Errorf("marshal text as json: %w", err)
 	}
-	return string(data), nil
+	return data, nil
 }
 
 // RenderText returns the string form of t. A nil t renders as "".
@@ -58,6 +70,22 @@ func RenderText(t Text) (string, error) {
 		return "", nil
 	}
 	return t.DecisionText()
+}
+
+// RenderValue returns nil for a nil t, DecisionValue for a StructuredText,
+// and the rendered string as a JSON string for any other Text.
+func RenderValue(t Text) (json.RawMessage, error) {
+	if nilOrNilPointer(t) {
+		return nil, nil
+	}
+	if structured, ok := t.(StructuredText); ok {
+		return structured.DecisionValue()
+	}
+	s, err := t.DecisionText()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(s)
 }
 
 func nilOrNilPointer(v any) bool {
@@ -137,7 +165,9 @@ func (NoulQuestion) GetType() QuestionType { return QuestionTypeNoul }
 // answered independently against the same input.
 type DecisionCall struct {
 	// Input is the shared context for all questions. It accepts TextPart and
-	// FilePart values, where a FilePart must be an image.
+	// FilePart values with any well-formed media type. Each provider decides which
+	// types it supports: Gemini accepts images, audio, video and documents;
+	// TypeSafe accepts PNG and JPEG images.
 	Input []MessagePart `json:"input"`
 	// Questions are keyed by a name of your choice, which keys the answers too.
 	Questions map[string]Question `json:"questions"`
@@ -189,15 +219,15 @@ func validateDecisionInputPart(part MessagePart) error {
 		return nil
 	}
 	if file, ok := AsMessagePart[FilePart](part); ok {
-		if !strings.HasPrefix(file.MediaType, "image/") {
-			return fmt.Errorf("files must be images, got media type %q", file.MediaType)
+		if _, _, err := mime.ParseMediaType(file.MediaType); err != nil {
+			return fmt.Errorf("invalid media type %q: %w", file.MediaType, err)
 		}
 		if len(file.Data) == 0 {
-			return errors.New("image has no data")
+			return errors.New("file has no data")
 		}
 		return nil
 	}
-	return fmt.Errorf("unsupported part type %q, use text or image files", part.GetType())
+	return fmt.Errorf("unsupported part type %q, use text or file parts", part.GetType())
 }
 
 func validateQuestion(question Question) error {
@@ -270,8 +300,20 @@ func validateScoreQuestion(q ScoreQuestion) error {
 
 func validateTexts(texts ...Text) error {
 	for _, text := range texts {
-		if _, err := RenderText(text); err != nil {
+		if nilOrNilPointer(text) {
+			continue
+		}
+		if _, err := text.DecisionText(); err != nil {
 			return err
+		}
+		if structured, ok := text.(StructuredText); ok {
+			value, err := structured.DecisionValue()
+			if err != nil {
+				return err
+			}
+			if !json.Valid(value) {
+				return errors.New("invalid JSON from DecisionValue")
+			}
 		}
 	}
 	return nil

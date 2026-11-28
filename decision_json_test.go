@@ -152,25 +152,58 @@ func TestDecisionJSON_UnknownTypes(t *testing.T) {
 	require.ErrorContains(t, err, "unknown answer type: unregistered")
 }
 
-func TestDecisionJSON_RenderedText(t *testing.T) {
+func TestDecisionJSON_StructuredText(t *testing.T) {
 	t.Parallel()
 
-	text := JSONText([]string{"a", "b"})
-	want := String(`["a","b"]`)
-	choice := roundTripJSON(t, ChoiceQuestion{Instructions: text, Options: []ChoiceOption{{Description: text}}})
-	require.Equal(t, ChoiceQuestion{Instructions: want, Options: []ChoiceOption{{Description: want}}}, choice)
+	check := func(text Text, want string) {
+		t.Helper()
+		require.IsType(t, JSONText(nil), text)
+		value, err := text.(StructuredText).DecisionValue()
+		require.NoError(t, err)
+		require.Equal(t, want, string(value))
+	}
+	instructions := customStructuredText{String: "fallback", value: json.RawMessage(`{ "b": 9007199254740993, "a": true }`)}
+	const want = `{"b":9007199254740993,"a":true}`
 
-	score := roundTripJSON(t, ScoreQuestion{Instructions: text, Levels: []ScoreLevel{{Description: text}}})
-	require.Equal(t, ScoreQuestion{Instructions: want, Levels: []ScoreLevel{{Description: want}}}, score)
+	choice := roundTripJSON(t, ChoiceQuestion{Instructions: instructions, Options: []ChoiceOption{{Description: JSONText([]string{"a", "b"})}}})
+	check(choice.Instructions, want)
+	check(choice.Options[0].Description, `["a","b"]`)
 
-	noul := roundTripJSON(t, NoulQuestion{Instructions: text, TrueDescription: text, FalseDescription: text})
-	require.Equal(t, NoulQuestion{Instructions: want, TrueDescription: want, FalseDescription: want}, noul)
+	score := roundTripJSON(t, ScoreQuestion{Instructions: instructions, Levels: []ScoreLevel{{Description: JSONText("low")}}})
+	check(score.Instructions, want)
+	check(score.Levels[0].Description, `"low"`)
+
+	q := NoulQuestion{Instructions: instructions, TrueDescription: JSONText(true), FalseDescription: JSONText(nil)}
+	encoded, err := json.Marshal(q)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"instructions":{"json":`+want+`},"true_description":{"json":true},"false_description":{"json":null}}`, string(encoded))
+	noul := roundTripJSON(t, q)
+	check(noul.Instructions, want)
+	check(noul.TrueDescription, `true`)
+	check(noul.FalseDescription, `null`)
+}
+
+func TestDecisionJSON_LegacyText(t *testing.T) {
+	t.Parallel()
+
+	var q NoulQuestion
+	require.NoError(t, json.Unmarshal([]byte(`{"instructions":"[1,2]"}`), &q))
+	require.Equal(t, String(`[1,2]`), q.Instructions)
+}
+
+func TestDecisionJSON_InvalidText(t *testing.T) {
+	t.Parallel()
+
+	for _, text := range []string{`{}`, `{"json":1,"x":2}`, `{"JSON":1}`, `{"json":1,"json":2}`, `{"json":{"a":1,"a":2}}`, `[]`, `1`, `false`} {
+		var q NoulQuestion
+		require.Error(t, json.Unmarshal([]byte(`{"instructions":`+text+`}`), &q), text)
+	}
 }
 
 func TestDecisionJSON_NilText(t *testing.T) {
 	t.Parallel()
 
-	for _, absent := range []Text{nil, (*String)(nil)} {
+	for _, absent := range []Text{nil, (*String)(nil), (*customStructuredText)(nil)} {
 		q := NoulQuestion{TrueDescription: absent, FalseDescription: String("")}
 		encoded, err := json.Marshal(q)
 		require.NoError(t, err)

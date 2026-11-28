@@ -9,9 +9,36 @@ Google AI Studio and create a new API key. For local tests or replay,
 `WithSkipAuth(true)` substitutes a dummy Gemini key instead of using your
 configured key or one from the environment. Explicit custom headers still apply.
 
+### Decisions
+
 Decisions are available only on the Gemini Developer API and always use
 `/v1beta/decisions`, even when `GOOGLE_GENAI_API_VERSION` selects another
 version. Other Gemini requests use `v1beta` unless that variable is set.
+
+Combine text, images, audio, video and documents in `DecisionCall.Input`.
+For each `fantasy.FilePart`, set `Data` to the file bytes and `MediaType` to
+its MIME type. The provider sends inline data only; URI and Files API references
+are not supported yet. The [Decisions API guide](https://ai.google.dev/gemini-api/docs/decisions-api)
+limits inline data to 100 MB per request, or 50 MB for PDFs. The provider does
+not enforce these sizes locally.
+
+Set `FilePart.ProviderOptions` with `google.NewProviderFileOptions` to request
+processing for that file:
+
+| Input | `google.ProviderFileOptions` fields |
+| --- | --- |
+| Image | `Resolution` |
+| Audio | `StartOffset`, `EndOffset` (`time.Duration`) |
+| Video | `Resolution`, `StartOffset`, `EndOffset`, `FPS` (positive sampling rate) |
+| Paginated document (PDF, Word, OpenDocument text, or presentation) | `Resolution`, `StartPage`, `EndPage` (1-indexed, inclusive) |
+| Spreadsheet (CSV, XLS, XLSX or ODS) | `Resolution`, `SheetIndex` (1-indexed), `VisibleCells` (A1 range, e.g. `A1:D10`) |
+
+The provider accepts `low`, `medium`, `high` and `ultra_high` for `Resolution`.
+The SDK exposes this field on documents too, but the Decisions guide documents
+resolution controls for images and video, with `ultra_high` for images only.
+A non-empty `FilePart.Filename` sets the video block's `name`; filenames on
+other input kinds are ignored. Google options on text parts are ignored with
+an `unsupported-setting` warning.
 
 ## Vertex
 
@@ -99,9 +126,11 @@ All inputs go out in one request. The request is not split and not retried.
 
 ### Models and modalities
 
-What a model accepts is decided by the service. The provider only checks that a
-file is an image, audio, video or PDF, and it never keeps a table of models, so
-an unsupported combination comes back as an error from the service.
+`EmbeddingModel` rejects `multimodalembedding` models (including
+`multimodalembedding@001`): the SDK sends a text-only request that does not
+match their protocol. Use `gemini-embedding-2` for multimodal inputs.
+For supported routes, the provider checks that each file is an image, audio,
+video or PDF; the service decides which modalities the model accepts.
 
 | | `gemini-embedding-2` | `gemini-embedding-001` |
 |---|---|---|
@@ -142,6 +171,15 @@ call := fantasy.EmbeddingCall{
   (case-sensitive), the SDK uses `:predict`, as for `text-embedding-005`.
   This route uses only the text of the first part of each input. The response
   warns about ignored later parts and about either option above if set.
+- `AutoTruncate` is Vertex-only. Leave it nil for the service default, or set
+  `new(false)` to disable automatic truncation. The provider sends an explicit
+  `autoTruncate: false` in the request (in every entry for a batch), which the
+  SDK would otherwise omit.
+- When Vertex reports billing or input statistics, `response.ProviderMetadata[google.Name]`
+  holds a `*google.EmbeddingProviderMetadata`. `BillableCharacterCount` is the
+  reported batch count. When any input has statistics, `Inputs` follows vector
+  order and includes each input's token count (nil if unreported), truncation
+  flag, and token counts by modality. Otherwise `Inputs` is nil.
 - A warning identifies each input the service reports as truncated. On
   `:predict`, usage is empty unless every input has a positive token count.
 - Models whose final name segment contains `maas` embed one input per request.

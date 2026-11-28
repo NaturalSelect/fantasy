@@ -3,6 +3,8 @@ package google
 import (
 	"encoding/json"
 	"io"
+	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/stretchr/testify/require"
@@ -401,6 +404,134 @@ func TestDecisionModel_Input(t *testing.T) {
 			require.Equal(t, mediaType, image["mime_type"])
 		}
 	})
+}
+
+func TestDecisionModel_FileInput(t *testing.T) {
+	t.Parallel()
+	video := NewProviderFileOptions(&ProviderFileOptions{
+		Resolution: new("high"), FPS: new(2.5), StartOffset: new(time.Duration(0)), EndOffset: new(30 * time.Second),
+	})
+	raw, err := json.Marshal(video[Name])
+	require.NoError(t, err)
+	decoded, err := fantasy.UnmarshalProviderOptions(map[string]json.RawMessage{Name: raw})
+	require.NoError(t, err)
+	wantVideo := map[string]any{
+		"type": "video", "mime_type": "video/mp4", "name": "clip.mp4", "resolution": "high",
+		"processing": map[string]any{"type": "static", "fps": 2.5, "start_offset": "0s", "end_offset": "30s"},
+	}
+	for _, tc := range []struct {
+		name, mediaType string
+		opts            fantasy.ProviderOptions
+		want            map[string]any
+	}{
+		{"wav offsets", "Audio/WAV; rate=44100", NewProviderFileOptions(&ProviderFileOptions{StartOffset: new(1250 * time.Millisecond), EndOffset: new(3 * time.Second)}), map[string]any{
+			"type": "audio", "mime_type": "audio/wav", "processing": map[string]any{"type": "static", "start_offset": "1.25s", "end_offset": "3s"},
+		}},
+		{"mp4 processing", "video/mp4", video, wantVideo},
+		{"mp4 registry options", "video/mp4", decoded, wantVideo},
+		{"pdf pages", "application/pdf", NewProviderFileOptions(&ProviderFileOptions{Resolution: new("medium"), StartPage: new(1), EndPage: new(3)}), map[string]any{
+			"type": "document", "mime_type": "application/pdf", "resolution": "medium",
+			"processing": map[string]any{"type": "static", "page_options": map[string]any{"start_page": float64(1), "end_page": float64(3)}},
+		}},
+		{"csv cells", "text/csv; charset=utf-8", NewProviderFileOptions(&ProviderFileOptions{SheetIndex: new(1), VisibleCells: new("A1:D5")}), map[string]any{
+			"type": "document", "mime_type": "text/csv",
+			"processing": map[string]any{"type": "static", "spreadsheet_options": map[string]any{"sheet_index": float64(1), "visible_cells": "A1:D5"}},
+		}},
+		{"image resolution", "image/webp", NewProviderFileOptions(&ProviderFileOptions{Resolution: new("ultra_high")}), map[string]any{
+			"type": "image", "mime_type": "image/webp", "resolution": "ultra_high",
+		}},
+		{"typed nil", "audio/aac", fantasy.ProviderOptions{Name: (*ProviderFileOptions)(nil)}, map[string]any{"type": "audio", "mime_type": "audio/aac"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			model, recorder := newGeminiDecisionModel(t, http.StatusOK, blueResponseBody())
+			call := blueCall()
+			call.Input = []fantasy.MessagePart{fantasy.FilePart{Data: []byte("media"), Filename: "clip.mp4", MediaType: tc.mediaType, ProviderOptions: tc.opts}}
+			response, err := model.Decide(t.Context(), call)
+			require.NoError(t, err)
+			require.Empty(t, response.Warnings)
+			want := maps.Clone(tc.want)
+			want["data"] = encodeImage("media")
+			require.Equal(t, []any{want}, recorder.only(t).body["input"])
+		})
+	}
+}
+
+func TestDecisionModel_UnsupportedMediaType(t *testing.T) {
+	t.Parallel()
+	model, recorder := newGeminiDecisionModel(t, http.StatusOK, blueResponseBody())
+	call := blueCall()
+	call.Input = append(call.Input, fantasy.FilePart{Data: []byte("zip"), MediaType: "application/zip"})
+	_, err := model.Decide(t.Context(), call)
+	requireFantasyError(t, err, "invalid argument", "input part 1")
+	for _, mediaType := range []string{"application/zip", "image/png", "audio/wav", "video/mp4", "application/pdf", "text/csv"} {
+		require.ErrorContains(t, err, mediaType)
+	}
+	require.Empty(t, recorder.requests())
+}
+
+func TestDecisionModel_InvalidFileOptions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, mediaType, field string
+		opts                   fantasy.ProviderOptionsData
+	}{
+		{"wrong type", "image/png", "ProviderFileOptions", &ProviderOptions{}},
+		{"image offsets", "image/png", "offset", &ProviderFileOptions{EndOffset: new(time.Second)}},
+		{"audio resolution", "audio/wav", "resolution", &ProviderFileOptions{Resolution: new("high")}},
+		{"audio fps", "audio/wav", "fps", &ProviderFileOptions{FPS: new(2.0)}},
+		{"video pages", "video/mp4", "page", &ProviderFileOptions{StartPage: new(1)}},
+		{"pdf cells", "application/pdf", "spreadsheet", &ProviderFileOptions{VisibleCells: new("A2")}},
+		{"csv pages", "text/csv", "page", &ProviderFileOptions{EndPage: new(2)}},
+		{"unknown resolution", "image/png", "resolution", &ProviderFileOptions{Resolution: new("max")}},
+		{"negative start", "audio/wav", "start_offset", &ProviderFileOptions{StartOffset: new(-time.Second)}},
+		{"negative end", "video/mp4", "end_offset", &ProviderFileOptions{EndOffset: new(-time.Second)}},
+		{"zero audio end", "audio/wav", "end_offset", &ProviderFileOptions{EndOffset: new(time.Duration(0))}},
+		{"equal offsets", "video/mp4", "end_offset", &ProviderFileOptions{StartOffset: new(time.Second), EndOffset: new(time.Second)}},
+		{"zero fps", "video/mp4", "fps", &ProviderFileOptions{FPS: new(0.0)}},
+		{"non-finite fps", "video/mp4", "fps", &ProviderFileOptions{FPS: new(math.Inf(1))}},
+		{"zero start page", "application/pdf", "start_page", &ProviderFileOptions{StartPage: new(0)}},
+		{"zero end page", "application/pdf", "end_page", &ProviderFileOptions{EndPage: new(0)}},
+		{"reversed pages", "application/pdf", "end_page", &ProviderFileOptions{StartPage: new(3), EndPage: new(2)}},
+		{"zero sheet index", "text/csv", "sheet_index", &ProviderFileOptions{SheetIndex: new(0)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			model, recorder := newGeminiDecisionModel(t, http.StatusOK, blueResponseBody())
+			call := blueCall()
+			call.Input = append(call.Input, fantasy.FilePart{Data: []byte("data"), MediaType: tc.mediaType, ProviderOptions: fantasy.ProviderOptions{Name: tc.opts}})
+			_, err := model.Decide(t.Context(), call)
+			requireFantasyError(t, err, "invalid argument", "input part 1")
+			require.ErrorContains(t, err, tc.field)
+			require.Empty(t, recorder.requests())
+		})
+	}
+}
+
+func TestDecisionModel_TextPartWarnings(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int{1, 2} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			t.Parallel()
+			model, recorder := newGeminiDecisionModel(t, http.StatusOK, blueResponseBody())
+			call := blueCall()
+			call.ProviderOptions = fantasy.ProviderOptions{Name: &ProviderOptions{}}
+			call.Input = nil
+			for range n {
+				call.Input = append(call.Input, fantasy.TextPart{Text: "hello", ProviderOptions: call.ProviderOptions})
+			}
+			response, err := model.Decide(t.Context(), call)
+			require.NoError(t, err)
+			require.Len(t, recorder.requests(), 1)
+			require.Len(t, response.Warnings, n+1)
+			require.Equal(t, "provider_options.google", response.Warnings[0].Setting)
+			for i, warning := range response.Warnings[1:] {
+				require.Equal(t, fantasy.CallWarningTypeUnsupportedSetting, warning.Type)
+				require.Equal(t, "input["+strconv.Itoa(i)+"].provider_options.google", warning.Setting)
+				require.Contains(t, warning.Message, "text parts")
+			}
+		})
+	}
 }
 
 func TestDecisionModel_UserAgent(t *testing.T) {
@@ -1291,13 +1422,7 @@ func TestDecisionModel_Validation(t *testing.T) {
 			name:    "unsupported image type",
 			call:    withInput(fantasy.FilePart{Data: []byte("picture-bytes"), MediaType: "image/svg+xml"}),
 			title:   "invalid argument",
-			message: `image media type "image/svg+xml" is not supported`,
-		},
-		{
-			name:    "file that is not an image",
-			call:    withInput(fantasy.FilePart{Data: []byte("document-bytes"), MediaType: "application/pdf"}),
-			title:   "invalid argument",
-			message: "files must be images",
+			message: `media type "image/svg+xml" is not supported`,
 		},
 	} {
 		t.Run("should reject "+tc.name+" before sending a request", func(t *testing.T) {

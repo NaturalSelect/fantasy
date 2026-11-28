@@ -1,6 +1,7 @@
 package fantasy
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -20,6 +21,14 @@ func (boxAnswer) GetType() QuestionType { return "box" }
 type failingText struct{}
 
 func (failingText) DecisionText() (string, error) { return "", errors.New("boom") }
+
+type customStructuredText struct {
+	String
+	value json.RawMessage
+	err   error
+}
+
+func (t customStructuredText) DecisionValue() (json.RawMessage, error) { return t.value, t.err }
 
 func validDecisionCall() DecisionCall {
 	return DecisionCall{
@@ -72,6 +81,32 @@ func TestText(t *testing.T) {
 	})
 }
 
+func TestRenderValue(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		text Text
+		want json.RawMessage
+	}{
+		{"nil", nil, nil},
+		{"typed nil", (*customStructuredText)(nil), nil},
+		{"string", String(`a"b`), json.RawMessage(`"a\"b"`)},
+		{"JSONText", JSONText([]int{1, 2}), json.RawMessage(`[1,2]`)},
+		{"custom", customStructuredText{String: "fallback", value: json.RawMessage(`42`)}, json.RawMessage(`42`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := RenderValue(tc.text)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+	for _, text := range []Text{failingText{}, JSONText(make(chan int)), customStructuredText{err: errors.New("boom")}} {
+		_, err := RenderValue(text)
+		require.Error(t, err)
+	}
+}
+
 func TestRenderScoreLevel(t *testing.T) {
 	t.Parallel()
 
@@ -119,25 +154,44 @@ func TestDecisionCall_Validate(t *testing.T) {
 			wantErr: "input part 0: part is nil",
 		},
 		{
-			name: "non-image file",
+			name: "document input",
 			mutate: func(c *DecisionCall) {
 				c.Input = append(c.Input, FilePart{MediaType: "application/pdf", Data: []byte{1}})
 			},
-			wantErr: "input part 1: files must be images",
 		},
 		{
-			name: "image without data",
+			name: "audio input",
+			mutate: func(c *DecisionCall) {
+				c.Input = append(c.Input, FilePart{MediaType: "audio/wav", Data: []byte{1}})
+			},
+		},
+		{
+			name: "empty media type",
+			mutate: func(c *DecisionCall) {
+				c.Input = append(c.Input, FilePart{Data: []byte{1}})
+			},
+			wantErr: "input part 1: invalid media type",
+		},
+		{
+			name: "malformed media type",
+			mutate: func(c *DecisionCall) {
+				c.Input = append(c.Input, FilePart{MediaType: "image/png; broken", Data: []byte{1}})
+			},
+			wantErr: "input part 1: invalid media type",
+		},
+		{
+			name: "file without data",
 			mutate: func(c *DecisionCall) {
 				c.Input = append(c.Input, FilePart{MediaType: "image/png"})
 			},
-			wantErr: "input part 1: image has no data",
+			wantErr: "input part 1: file has no data",
 		},
 		{
 			name: "unsupported part type",
 			mutate: func(c *DecisionCall) {
 				c.Input = append(c.Input, ReasoningPart{Text: "hmm"})
 			},
-			wantErr: "input part 1: unsupported part type",
+			wantErr: "use text or file parts",
 		},
 		{
 			name:    "no questions",
@@ -200,6 +254,26 @@ func TestDecisionCall_Validate(t *testing.T) {
 				c.Questions["x"] = ChoiceQuestion{Options: []ChoiceOption{{Name: "a", Description: failingText{}}}}
 			},
 			wantErr: `question "x": option "a": boom`,
+		},
+		{
+			name: "invalid structured option description",
+			mutate: func(c *DecisionCall) {
+				c.Questions["x"] = ChoiceQuestion{Options: []ChoiceOption{{Name: "a", Description: customStructuredText{value: json.RawMessage(`{`)}}}}
+			},
+			wantErr: `question "x": option "a": invalid JSON`,
+		},
+		{
+			name: "structured instructions fail to render",
+			mutate: func(c *DecisionCall) {
+				c.Questions["x"] = NoulQuestion{Instructions: customStructuredText{err: errors.New("value failed")}}
+			},
+			wantErr: `question "x": value failed`,
+		},
+		{
+			name: "typed nil structured instructions",
+			mutate: func(c *DecisionCall) {
+				c.Questions["x"] = NoulQuestion{Instructions: (*customStructuredText)(nil)}
+			},
 		},
 		{
 			name: "score without levels",

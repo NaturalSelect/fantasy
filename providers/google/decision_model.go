@@ -3,7 +3,6 @@ package google
 import (
 	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -83,7 +82,7 @@ func (m *decisionModel) Decide(ctx context.Context, call fantasy.DecisionCall) (
 	if err := call.Validate(); err != nil {
 		return nil, err
 	}
-	input, err := decisionInput(call.Input)
+	input, warnings, err := decisionInput(call.Input)
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +119,7 @@ func (m *decisionModel) Decide(ctx context.Context, call fantasy.DecisionCall) (
 		return nil, toProviderErr(err)
 	}
 	defer result.HTTPMeta.Response.Body.Close()
-	return m.toResponse(call, result)
+	return m.toResponse(call, result, warnings)
 }
 
 type decisionResponseKey struct{}
@@ -155,31 +154,38 @@ func invalidDecisionResponse(format string, args ...any) error {
 	return &fantasy.Error{Title: "invalid response", Message: fmt.Sprintf(format, args...)}
 }
 
-func decisionInput(parts []fantasy.MessagePart) (decisions.Input, error) {
+func decisionInput(parts []fantasy.MessagePart) (decisions.Input, []fantasy.CallWarning, error) {
+	var warnings []fantasy.CallWarning
 	contents := make([]decisions.DecisionInputContent, 0, len(parts))
 	for i, part := range parts {
 		if text, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok {
 			if text.Text == "" {
-				return decisions.Input{}, invalidDecisionArgument("input part %d: text must not be empty", i)
+				return decisions.Input{}, nil, invalidDecisionArgument("input part %d: text must not be empty", i)
+			}
+			if _, ok := text.ProviderOptions[Name]; ok {
+				warnings = append(warnings, fantasy.CallWarning{
+					Type:    fantasy.CallWarningTypeUnsupportedSetting,
+					Setting: fmt.Sprintf("input[%d].provider_options.google", i),
+					Message: "Gemini decision text parts do not support Google provider options",
+				})
 			}
 			if len(parts) == 1 {
-				return decisions.NewInput(text.Text), nil
+				return decisions.NewInput(text.Text), warnings, nil
 			}
 			contents = append(contents, decisions.NewDecisionInputContent(gi.TextContent{Text: text.Text}))
 			continue
 		}
 		file, ok := fantasy.AsMessagePart[fantasy.FilePart](part)
 		if !ok {
-			return decisions.Input{}, invalidDecisionArgument("input part %d: unsupported part type", i)
+			return decisions.Input{}, nil, invalidDecisionArgument("input part %d: unsupported part type", i)
 		}
-		mimeType := gi.ImageContentMimeType(file.MediaType)
-		if !mimeType.IsExact() {
-			return decisions.Input{}, invalidDecisionArgument("input part %d: image media type %q is not supported, use png, jpeg, webp, heic, heif, gif, bmp or tiff", i, file.MediaType)
+		content, err := decisionFileContent(i, file)
+		if err != nil {
+			return decisions.Input{}, nil, err
 		}
-		data := base64.StdEncoding.EncodeToString(file.Data)
-		contents = append(contents, decisions.NewDecisionInputContent(gi.ImageContent{Data: &data, MimeType: &mimeType}))
+		contents = append(contents, content)
 	}
-	return decisions.NewInput(contents), nil
+	return decisions.NewInput(contents), warnings, nil
 }
 
 func decisionQuestions(questions map[string]fantasy.Question) (map[string]decisions.Question, error) {
@@ -316,7 +322,7 @@ func noulQuestion(q fantasy.NoulQuestion) (decisions.Question, error) {
 	return decisions.NewQuestion(noul), nil
 }
 
-func (m *decisionModel) toResponse(call fantasy.DecisionCall, result *operations.CreateDecisionResponse) (*fantasy.DecisionResponse, error) {
+func (m *decisionModel) toResponse(call fantasy.DecisionCall, result *operations.CreateDecisionResponse, inputWarnings []fantasy.CallWarning) (*fantasy.DecisionResponse, error) {
 	body := result.CreateDecisionResponse
 	if body == nil {
 		return nil, invalidDecisionResponse("the response was empty")
@@ -357,6 +363,7 @@ func (m *decisionModel) toResponse(call fantasy.DecisionCall, result *operations
 			Message: "Gemini decision models do not support Google provider options",
 		}}
 	}
+	response.Warnings = append(response.Warnings, inputWarnings...)
 	return response, nil
 }
 

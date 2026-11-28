@@ -53,12 +53,53 @@ fmt.Println(tone.Choice, tone.Probabilities)
   TypeSafe leans toward the first option.
 - **Limits.** A choice question has 1 to 255 options and a score question has 1
   to 10 levels. Both are checked before the request is sent.
-- **Images.** PNG and JPEG only. Each image is sent as an asset and referenced
-  from the input text. Size limits are checked by the server.
+- **Images.** PNG and JPEG only. The provider sends requests with images as
+  multipart uploads; requests without images remain plain JSON. It checks the
+  16 MiB limit per image and the 32 MiB limit for the complete multipart body,
+  including framing. TypeSafe checks image dimensions, pixel counts, and the
+  size after it processes the images and expands their references.
 - **Score levels.** A level is sent as `Label: Description`, or just the label
-  when it has no description. `ScoreAnswer.Legend` is built from your labels.
+  when it has no description. A structured description is sent as
+  `{"label": ..., "description": ...}`. `ScoreAnswer.Legend` uses your labels.
 - **Model name.** The response `model` field can echo an alias such as
   `jev-latest` instead of a version. If omitted, the requested model ID is used.
+
+## Structured values and named images
+
+Question instructions and criteria can be strings, objects, arrays, or null.
+`fantasy.JSONText(v)` now sends the JSON **value**, not a string containing its
+JSON encoding. Use `fantasy.String` to send literal text. TypeSafe allows up to
+64 nested objects and arrays in each state, instructions, or criteria field.
+
+By default, `Input` becomes one string, with generated references for any
+`FilePart` images. To send an object or array as `state`, set `StructuredState`
+and pass exactly one `TextPart` containing the JSON. Put images in `Assets`:
+
+```go
+call := fantasy.DecisionCall{
+	Input: []fantasy.MessagePart{fantasy.TextPart{Text: `{"camera":"door-photo"}`}},
+	Questions: map[string]fantasy.Question{
+		"badge": typesafe.BoxQuestion{Instructions: fantasy.JSONText(map[string]string{
+			"find": "Locate the badge in the camera image",
+		})},
+	},
+	ProviderOptions: typesafe.NewDecisionProviderOptions(&typesafe.DecisionProviderOptions{
+		StructuredState: new(true),
+		Assets: map[string]fantasy.FilePart{
+			"door-photo": {MediaType: "image/jpeg", Data: jpegBytes},
+		},
+	}),
+}
+```
+
+`Assets` also works with plain text input. Each key must occur in a string
+**value** in the state, instructions, or criteria, either alone or inside a
+longer string. The local reference check cannot tell when a key occurs only
+as a JSON object key; TypeSafe does not substitute object keys and will reject
+that request. Use nonblank UTF-8 keys that are not substrings of one another:
+at most 1,024 bytes per key and 65,536 bytes across all references (including
+generated ones). Reuse the same key to upload an image only once. Distinct
+user keys need separate file parts even if their bytes match.
 
 ## Differences from other decision providers
 
@@ -97,7 +138,7 @@ call.ProviderOptions = typesafe.NewDecisionProviderOptions(&typesafe.DecisionPro
 ## Box questions
 
 `typesafe.BoxQuestion` finds something in an image. It needs at least one image
-in the input and a model from Jev 1.14 on, so `jev-1.13.0` rejects it. The
+in `Input` or `Assets` and a model from Jev 1.14 on, so `jev-1.13.0` rejects it. The
 other providers do not support it.
 
 ```go

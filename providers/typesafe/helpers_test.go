@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -22,6 +23,12 @@ type recordedRequest struct {
 	query  string
 	header http.Header
 	body   []byte
+	parts  []recordedPart
+}
+
+type recordedPart struct {
+	name, contentType string
+	data              []byte
 }
 
 func (r recordedRequest) fields(t *testing.T) map[string]json.RawMessage {
@@ -70,9 +77,36 @@ func newTestProvider(t *testing.T, handler http.HandlerFunc, opts ...Option) (fa
 
 	recorded := &testServer{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		recorded.add(recordedRequest{method: r.Method, path: r.URL.Path, query: r.URL.RawQuery, header: r.Header.Clone(), body: body})
-		r.Body = io.NopCloser(bytes.NewReader(body))
+		rec := recordedRequest{method: r.Method, path: r.URL.Path, query: r.URL.RawQuery, header: r.Header.Clone()}
+		var err error
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+			reader, parseErr := r.MultipartReader()
+			err = parseErr
+			for err == nil {
+				part, nextErr := reader.NextPart()
+				if nextErr == io.EOF {
+					break
+				}
+				if nextErr != nil {
+					err = nextErr
+					break
+				}
+				var data []byte
+				data, err = io.ReadAll(part)
+				rec.parts = append(rec.parts, recordedPart{part.FormName(), part.Header.Get("Content-Type"), data})
+			}
+			if len(rec.parts) > 0 {
+				rec.body = rec.parts[0].data
+			}
+		} else {
+			rec.body, err = io.ReadAll(r.Body)
+		}
+		recorded.add(rec)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(rec.body))
 		handler(w, r)
 	}))
 	t.Cleanup(server.Close)
@@ -138,7 +172,7 @@ func answerAll(w http.ResponseWriter, r *http.Request) {
 			probabilities[winner] = 1
 			answers[name] = map[string]any{"type": "choice", "choice": winner, "confidence": 1, "probabilities": probabilities}
 		case "score":
-			var levels []string
+			var levels []json.RawMessage
 			if err := json.Unmarshal(question.Criteria, &levels); err != nil || len(levels) == 0 {
 				http.Error(w, "invalid score criteria", http.StatusBadRequest)
 				return

@@ -139,13 +139,15 @@ func TestBoxJSON(t *testing.T) {
 	q := BoxQuestion{Instructions: fantasy.JSONText([]string{"logo"})}
 	data, err := json.Marshal(q)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"instructions":"[\"logo\"]"}`, string(data))
+	require.JSONEq(t, `{"instructions":["logo"]}`, string(data))
 	decoded, err := decodeBoxQuestion(data)
 	require.NoError(t, err)
-	require.Equal(t, BoxQuestion{Instructions: fantasy.String(`["logo"]`)}, decoded)
+	value, err := fantasy.RenderValue(decoded.(BoxQuestion).Instructions)
+	require.NoError(t, err)
+	require.JSONEq(t, `["logo"]`, string(value))
 	_, err = json.Marshal(BoxQuestion{Instructions: fantasy.JSONText(make(chan int))})
 	require.Error(t, err)
-	_, err = decodeBoxQuestion([]byte(`{"instructions":[]}`))
+	_, err = decodeBoxQuestion([]byte(`{"instructions":42}`))
 	require.Error(t, err)
 
 	for _, confidence := range []*float64{nil, new(0.6)} {
@@ -209,6 +211,23 @@ func TestBoxDecisionJSONRoundTrip(t *testing.T) {
 	var result fantasy.DecisionResponse
 	require.NoError(t, json.Unmarshal(data, &result))
 	require.Equal(t, *response, result)
+}
+
+func TestAssetOptionsJSON(t *testing.T) {
+	options := DecisionProviderOptions{StructuredState: new(true), Assets: map[string]fantasy.FilePart{
+		"photo": {Data: []byte{0, 255, 17}, MediaType: "image/jpeg", Filename: "photo.jpg"},
+	}}
+	data, err := json.Marshal(options)
+	require.NoError(t, err)
+	var direct DecisionProviderOptions
+	require.NoError(t, json.Unmarshal(data, &direct))
+	require.Equal(t, options, direct)
+	decoded, err := fantasy.UnmarshalProviderOptions(map[string]json.RawMessage{Name: data})
+	require.NoError(t, err)
+	require.Equal(t, &options, decoded[Name])
+	bad := json.RawMessage(`{"type":"typesafe.decision_options","data":{"assets":{"photo":{"type":"text","data":{"text":"photo"}}}}}`)
+	_, err = fantasy.UnmarshalProviderOptions(map[string]json.RawMessage{Name: bad})
+	require.ErrorContains(t, err, "photo")
 }
 
 func TestProviderOptionsJSON(t *testing.T) {

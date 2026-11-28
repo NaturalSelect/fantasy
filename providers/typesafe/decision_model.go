@@ -4,9 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -14,7 +13,6 @@ import (
 	"maps"
 	"math"
 	"net/http"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -59,24 +57,35 @@ func (m *decisionModel) Decide(ctx context.Context, call fantasy.DecisionCall) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := call.Validate(); err != nil {
-		return nil, err
-	}
 	options, err := decisionProviderOptions(call)
 	if err != nil {
 		return nil, err
 	}
-	request, err := m.buildRequest(call)
+	if options.StructuredState != nil && *options.StructuredState {
+		for _, part := range call.Input {
+			switch part.(type) {
+			case fantasy.FilePart, *fantasy.FilePart:
+				return nil, invalidArgumentf("structured state cannot contain file parts; use Assets for images")
+			}
+		}
+		if len(call.Input) != 1 {
+			return nil, invalidArgumentf("structured state must be exactly one TextPart")
+		}
+	}
+	if err := call.Validate(); err != nil {
+		return nil, err
+	}
+	request, err := m.buildRequest(call, options)
 	if err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(request)
+	body, contentType, err := request.encode()
 	if err != nil {
-		return nil, &fantasy.Error{Title: "invalid argument", Message: "encode request: " + err.Error(), Cause: err}
+		return nil, err
 	}
 	hasImages := len(request.Assets) > 0
 
-	httpRequest, err := m.newHTTPRequest(ctx, call, options, body, hasImages)
+	httpRequest, err := m.newHTTPRequest(ctx, call, options, body, contentType, hasImages)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +141,7 @@ func decisionProviderOptions(call fantasy.DecisionCall) (*DecisionProviderOption
 	return options, nil
 }
 
-func (m *decisionModel) newHTTPRequest(ctx context.Context, call fantasy.DecisionCall, options *DecisionProviderOptions, body []byte, hasImages bool) (*http.Request, error) {
+func (m *decisionModel) newHTTPRequest(ctx context.Context, call fantasy.DecisionCall, options *DecisionProviderOptions, body []byte, contentType string, hasImages bool) (*http.Request, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, m.options.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, &fantasy.Error{Title: "invalid argument", Message: "create request: " + err.Error(), Cause: err}
@@ -154,7 +163,7 @@ func (m *decisionModel) newHTTPRequest(ctx context.Context, call fantasy.Decisio
 		}
 	}
 
-	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Content-Type", contentType)
 	// NOTE: A box question requires an image, so the images header is needed exactly when there are assets.
 	if hasImages {
 		request.Header.Set(imagesHeader, "true")
@@ -174,31 +183,31 @@ func transportError(err error) error {
 
 type wireRequest struct {
 	Model     string                  `json:"model"`
-	State     string                  `json:"state"`
+	State     json.RawMessage         `json:"state"`
 	Questions map[string]wireQuestion `json:"questions"`
 	Assets    map[string]wireAsset    `json:"assets,omitempty"`
+	uploads   []fantasy.FilePart
 }
 
 type wireAsset struct {
-	Type   string `json:"type"`
-	Format string `json:"format"`
-	Data   []byte `json:"data_base64"`
+	Type string `json:"type"`
+	Part string `json:"part"`
 }
 
 type wireQuestion struct {
 	Type         fantasy.QuestionType `json:"type"`
-	Instructions *string              `json:"instructions,omitempty"`
+	Instructions json.RawMessage      `json:"instructions,omitempty"`
 	Criteria     any                  `json:"criteria,omitempty"`
 }
 
 type noulCriteria struct {
-	True  string `json:"true,omitempty"`
-	False string `json:"false,omitempty"`
+	True  json.RawMessage `json:"true,omitempty"`
+	False json.RawMessage `json:"false,omitempty"`
 }
 
 type choiceCriterion struct {
 	name        string
-	description *string
+	description json.RawMessage
 }
 
 // NOTE: TypeSafe evaluates options in the given order and leans toward the
@@ -228,9 +237,7 @@ func (c choiceCriteria) MarshalJSON() ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-var imageReference = regexp.MustCompile(`image_[0-9a-f]{16}`)
-
-func (m *decisionModel) buildRequest(call fantasy.DecisionCall) (wireRequest, error) {
+func (m *decisionModel) buildRequest(call fantasy.DecisionCall, options *DecisionProviderOptions) (wireRequest, error) {
 	segments := make([]string, len(call.Input))
 	var images []int
 	for i, part := range call.Input {
@@ -240,71 +247,34 @@ func (m *decisionModel) buildRequest(call fantasy.DecisionCall) (wireRequest, er
 			images = append(images, i)
 		}
 	}
-	questions := make(map[string]wireQuestion, len(call.Questions))
+	request := wireRequest{Model: m.modelID, Questions: make(map[string]wireQuestion, len(call.Questions))}
+	if options.StructuredState != nil && *options.StructuredState {
+		request.State = json.RawMessage(segments[0])
+		switch jsontext.Value(request.State).Kind() {
+		case '{', '[':
+			if err := scanValue(request.State, maxValueDepth, nil); err != nil {
+				return wireRequest{}, invalidArgumentf("structured state: %v", err)
+			}
+		default:
+			return wireRequest{}, invalidArgumentf("structured state must be a JSON object or array")
+		}
+	} else {
+		request.State, _ = json.Marshal(strings.Join(segments, "\n\n"))
+	}
+	hasImages := len(images) > 0 || len(options.Assets) > 0
 	for _, name := range slices.Sorted(maps.Keys(call.Questions)) {
-		question, err := buildQuestion(name, call.Questions[name], len(images) > 0)
+		question, err := buildQuestion(name, call.Questions[name], hasImages)
 		if err != nil {
 			return wireRequest{}, err
 		}
-		questions[name] = question
+		request.Questions[name] = question
 	}
-	request := wireRequest{Model: m.modelID, Questions: questions}
-	if len(images) != 0 {
-		// NOTE: References use unescaped ASCII, so encoded questions cover all names and rendered text.
-		encoded, err := json.Marshal(questions)
-		if err != nil {
-			return wireRequest{}, &fantasy.Error{Title: "invalid argument", Message: "encode questions: " + err.Error(), Cause: err}
-		}
-		reserved := map[string]bool{}
-		reserve := func(text string) {
-			for _, ref := range imageReference.FindAllString(text, -1) {
-				reserved[ref] = true
-			}
-		}
-		reserve(string(encoded))
-		reserve(m.modelID)
-		for _, text := range segments {
-			reserve(text)
-		}
-		request.Assets = make(map[string]wireAsset)
-		for _, i := range images {
-			file, _ := fantasy.AsMessagePart[fantasy.FilePart](call.Input[i])
-			format, ok := imageFormat(file.MediaType)
-			if !ok {
-				return wireRequest{}, invalidArgumentf("image type %q is not supported, use image/png or image/jpeg", file.MediaType)
-			}
-			ref := assetReference(file.Data, reserved, request.Assets)
-			request.Assets[ref] = wireAsset{Type: "image", Format: format, Data: file.Data}
-			segments[i] = ref
+	if hasImages {
+		if err := request.addImages(call.Input, segments, images, options.Assets); err != nil {
+			return wireRequest{}, err
 		}
 	}
-	request.State = strings.Join(segments, "\n\n")
 	return request, nil
-}
-
-func assetReference(data []byte, reserved map[string]bool, assets map[string]wireAsset) string {
-	sum := sha256.Sum256(data)
-	for id := binary.BigEndian.Uint64(sum[:]); ; id++ {
-		// NOTE: Fixed-width keys prevent one asset reference from matching inside another.
-		ref := fmt.Sprintf("image_%016x", id)
-		if reserved[ref] {
-			continue
-		}
-		if existing, ok := assets[ref]; !ok || bytes.Equal(existing.Data, data) {
-			return ref
-		}
-	}
-}
-
-func imageFormat(mediaType string) (string, bool) {
-	switch mediaType {
-	case "image/png":
-		return "png", true
-	case "image/jpeg", "image/jpg":
-		return "jpeg", true
-	default:
-		return "", false
-	}
 }
 
 func buildQuestion(name string, question fantasy.Question, hasImages bool) (wireQuestion, error) {
@@ -317,7 +287,7 @@ func buildQuestion(name string, question fantasy.Question, hasImages bool) (wire
 		return scoreQuestion(name, q)
 	case BoxQuestion:
 		if !hasImages {
-			return wireQuestion{}, invalidArgumentf("question %q: a box question needs at least one image in the input", name)
+			return wireQuestion{}, invalidArgumentf("question %q: a box question needs at least one image in Input or Assets", name)
 		}
 		return boxQuestion(name, q)
 	default:
@@ -327,12 +297,12 @@ func buildQuestion(name string, question fantasy.Question, hasImages bool) (wire
 
 func noulQuestion(name string, q fantasy.NoulQuestion) (wireQuestion, error) {
 	var r textRenderer
-	question := wireQuestion{Type: fantasy.QuestionTypeNoul, Instructions: r.instructions(q.Instructions)}
-	criteria := noulCriteria{True: r.text(q.TrueDescription), False: r.text(q.FalseDescription)}
+	question := wireQuestion{Type: fantasy.QuestionTypeNoul, Instructions: r.optional(q.Instructions, 0)}
+	criteria := noulCriteria{True: r.optional(q.TrueDescription, 1), False: r.optional(q.FalseDescription, 1)}
 	if r.err != nil {
 		return wireQuestion{}, invalidQuestion(name, r.err)
 	}
-	if criteria != (noulCriteria{}) {
+	if len(criteria.True) != 0 || len(criteria.False) != 0 {
 		question.Criteria = criteria
 	}
 	return question, nil
@@ -345,12 +315,9 @@ func choiceQuestion(name string, q fantasy.ChoiceQuestion) (wireQuestion, error)
 	var r textRenderer
 	criteria := make(choiceCriteria, len(q.Options))
 	for i, option := range q.Options {
-		criteria[i] = choiceCriterion{name: option.Name}
-		if description := r.text(option.Description); description != "" {
-			criteria[i].description = &description
-		}
+		criteria[i] = choiceCriterion{name: option.Name, description: r.optional(option.Description, 1)}
 	}
-	question := wireQuestion{Type: fantasy.QuestionTypeChoice, Instructions: r.instructions(q.Instructions), Criteria: criteria}
+	question := wireQuestion{Type: fantasy.QuestionTypeChoice, Instructions: r.optional(q.Instructions, 0), Criteria: criteria}
 	if r.err != nil {
 		return wireQuestion{}, invalidQuestion(name, r.err)
 	}
@@ -362,11 +329,11 @@ func scoreQuestion(name string, q fantasy.ScoreQuestion) (wireQuestion, error) {
 		return wireQuestion{}, invalidArgumentf("question %q: a score question has at most %d levels, got %d", name, maxScoreLevels, len(q.Levels))
 	}
 	var r textRenderer
-	criteria := make([]string, len(q.Levels))
+	criteria := make([]json.RawMessage, len(q.Levels))
 	for i, level := range q.Levels {
 		criteria[i] = r.level(level)
 	}
-	question := wireQuestion{Type: fantasy.QuestionTypeScore, Instructions: r.instructions(q.Instructions), Criteria: criteria}
+	question := wireQuestion{Type: fantasy.QuestionTypeScore, Instructions: r.optional(q.Instructions, 0), Criteria: criteria}
 	if r.err != nil {
 		return wireQuestion{}, invalidQuestion(name, r.err)
 	}
@@ -387,28 +354,96 @@ type textRenderer struct {
 	err error
 }
 
-func (r *textRenderer) text(t fantasy.Text) string {
-	s, err := fantasy.RenderText(t)
-	if err != nil && r.err == nil {
-		r.err = err
+const maxValueDepth = 64
+
+func scanValue(raw json.RawMessage, maxDepth int, visitString func(string)) error {
+	d := jsontext.NewDecoder(bytes.NewReader(raw))
+	for {
+		token, err := d.ReadToken()
+		if err != nil {
+			return err
+		}
+		switch token.Kind() {
+		case '0':
+			if _, err := token.Float(); err != nil {
+				return err
+			}
+		case '"':
+			if visitString != nil {
+				visitString(token.String())
+			}
+		}
+		if depth := d.StackDepth(); maxDepth > 0 && depth > maxDepth {
+			return fmt.Errorf("nesting depth exceeds %d", maxValueDepth)
+		} else if depth == 0 {
+			if _, err := d.ReadToken(); err != io.EOF {
+				return errors.New("expected exactly one JSON value")
+			}
+			return nil
+		}
 	}
-	return s
 }
 
-func (r *textRenderer) instructions(t fantasy.Text) *string {
-	text := r.text(t)
-	if text == "" {
+func renderEntry(t fantasy.Text, enclosingDepth int) (json.RawMessage, error) {
+	raw, err := fantasy.RenderValue(t)
+	if err != nil || raw == nil {
+		return raw, err
+	}
+	if _, structured := t.(fantasy.StructuredText); structured {
+		switch jsontext.Value(raw).Kind() {
+		case '"', '{', '[', 'n':
+			if err := scanValue(raw, maxValueDepth-enclosingDepth, nil); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, errors.New("expected a JSON string, object, array or null")
+		}
+	}
+	return raw, nil
+}
+
+func (r *textRenderer) optional(t fantasy.Text, enclosingDepth int) json.RawMessage {
+	if r.err != nil {
 		return nil
 	}
-	return &text
+	var raw json.RawMessage
+	raw, r.err = renderEntry(t, enclosingDepth)
+	if bytes.Equal(bytes.TrimSpace(raw), []byte(`""`)) {
+		return nil
+	}
+	return raw
 }
 
-func (r *textRenderer) level(level fantasy.ScoreLevel) string {
-	s, err := fantasy.RenderScoreLevel(level)
-	if err != nil && r.err == nil {
-		r.err = err
+func (r *textRenderer) level(level fantasy.ScoreLevel) json.RawMessage {
+	if r.err != nil {
+		return nil
 	}
-	return s
+	if _, structured := level.Description.(fantasy.StructuredText); structured {
+		var value json.RawMessage
+		value, r.err = fantasy.RenderValue(level.Description)
+		if r.err != nil {
+			return nil
+		}
+		if value != nil {
+			r.err = scanValue(value, maxValueDepth-2, nil)
+			if r.err != nil {
+				return nil
+			}
+			entry, err := json.Marshal(struct {
+				Label       string          `json:"label"`
+				Description json.RawMessage `json:"description"`
+			}{level.Label, value})
+			r.err = err
+			return entry
+		}
+	}
+	var label string
+	label, r.err = fantasy.RenderScoreLevel(level)
+	if r.err != nil {
+		return nil
+	}
+	value, _ := json.Marshal(label)
+	return value
 }
 
 func invalidArgumentf(format string, args ...any) error {

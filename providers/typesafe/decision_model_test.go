@@ -2,8 +2,8 @@ package typesafe
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/png"
 	"maps"
@@ -61,7 +61,7 @@ func TestDecide_RequestBody(t *testing.T) {
 
 		require.Equal(
 			t,
-			`{"type":"choice","criteria":{"say \"hi\"":"two\nlines","json":"{\"a\":1}","empty":null}}`,
+			`{"type":"choice","criteria":{"say \"hi\"":"two\nlines","json":{"a":1},"empty":null}}`,
 			server.last(t).question(t, "q"),
 		)
 	})
@@ -213,6 +213,26 @@ func TestDecide_RequestBody(t *testing.T) {
 	})
 }
 
+func TestDecide_StructuredQuestions(t *testing.T) {
+	model, server := newTestModel(t, answerAll)
+	object := fantasy.JSONText(map[string]string{"find": "logo"})
+	array := fantasy.JSONText([]string{"example"})
+	call := textCall(map[string]fantasy.Question{
+		"n": fantasy.NoulQuestion{Instructions: object, TrueDescription: array, FalseDescription: fantasy.JSONText(nil)},
+		"c": fantasy.ChoiceQuestion{Instructions: array, Options: []fantasy.ChoiceOption{{Name: "one", Description: object}}},
+		"s": fantasy.ScoreQuestion{Instructions: object, Levels: []fantasy.ScoreLevel{{Label: "low", Description: array}}},
+		"b": BoxQuestion{Instructions: array},
+	})
+	call.Input = append(call.Input, pngPart("logo"))
+	_, err := model.Decide(t.Context(), call)
+	require.NoError(t, err)
+	r := server.last(t)
+	require.JSONEq(t, `{"type":"noul","instructions":{"find":"logo"},"criteria":{"true":["example"],"false":null}}`, r.question(t, "n"))
+	require.JSONEq(t, `{"type":"choice","instructions":["example"],"criteria":{"one":{"find":"logo"}}}`, r.question(t, "c"))
+	require.JSONEq(t, `{"type":"score","instructions":{"find":"logo"},"criteria":[{"label":"low","description":["example"]}]}`, r.question(t, "s"))
+	require.JSONEq(t, `{"type":"box","instructions":["example"]}`, r.question(t, "b"))
+}
+
 func TestDecide_ImageReferenceCollisions(t *testing.T) {
 	t.Parallel()
 	makePNG := func(pixel byte) fantasy.FilePart {
@@ -233,6 +253,7 @@ func TestDecide_ImageReferenceCollisions(t *testing.T) {
 	literal := "literal " + ref + " here"
 	for name, question := range map[string]fantasy.Question{
 		"caption":      fantasy.NoulQuestion{},
+		"structured":   fantasy.NoulQuestion{Instructions: fantasy.JSONText(json.RawMessage(`{"photo":"\u0069` + ref[1:] + `"}`))},
 		literal:        fantasy.NoulQuestion{},
 		"instructions": BoxQuestion{Instructions: fantasy.String(literal)},
 		"criteria":     fantasy.NoulQuestion{FalseDescription: fantasy.String(literal)},
@@ -248,7 +269,9 @@ func TestDecide_ImageReferenceCollisions(t *testing.T) {
 			}
 			_, err := model.Decide(t.Context(), call)
 			require.NoError(t, err)
-			fields := server.last(t).fields(t)
+			request := server.last(t)
+			require.Len(t, request.parts, 3)
+			fields := request.fields(t)
 			var assets map[string]wireAsset
 			require.NoError(t, json.Unmarshal(fields["assets"], &assets))
 			keys := slices.Collect(maps.Keys(assets))
@@ -258,12 +281,85 @@ func TestDecide_ImageReferenceCollisions(t *testing.T) {
 			for key, asset := range assets {
 				require.NotContains(t, literal, key)
 				count := 1
-				if bytes.Equal(asset.Data, file.Data) {
-					count = 2
+				for _, part := range request.parts[1:] {
+					if part.name == asset.Part && bytes.Equal(part.data, file.Data) {
+						count = 2
+					}
 				}
 				require.Equal(t, count, strings.Count(string(fields["state"]), key))
 			}
 		})
+	}
+}
+
+func TestDecide_Multipart(t *testing.T) {
+	model, server := newTestModel(t, answerAll)
+	call := noulCall()
+	jpeg := fantasy.FilePart{MediaType: "image/jpg", Data: []byte{0xff, 0, 1}}
+	call.Input = append(call.Input, pngPart("first"), jpeg, jpeg)
+	_, err := model.Decide(t.Context(), call)
+	require.NoError(t, err)
+	r := server.last(t)
+	require.Contains(t, r.header.Get("Content-Type"), "multipart/form-data; boundary=")
+	require.Len(t, r.parts, 3)
+	require.Equal(t, "request", r.parts[0].name)
+	require.Equal(t, "application/json", r.parts[0].contentType)
+	require.True(t, json.Valid(r.parts[0].data))
+	require.Equal(t, []recordedPart{{"image-0", "image/png", []byte("first")}, {"image-1", "image/jpeg", jpeg.Data}}, r.parts[1:])
+	require.JSONEq(t, fmt.Sprintf(`{%q:{"type":"image","part":"image-0"},%q:{"type":"image","part":"image-1"}}`, imageRef("first"), imageRef(string(jpeg.Data))), string(r.fields(t)["assets"]))
+}
+
+func TestDecide_StructuredState(t *testing.T) {
+	model, server := newTestModel(t, answerAll)
+	for _, raw := range []string{`{"order":1}`, `["order", 3]`, string(nested(64))} {
+		call := noulCall()
+		call.Input = []fantasy.MessagePart{&fantasy.TextPart{Text: raw}}
+		call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{StructuredState: new(true)})
+		_, err := model.Decide(t.Context(), call)
+		require.NoError(t, err)
+		require.JSONEq(t, raw, string(server.last(t).fields(t)["state"]))
+	}
+}
+
+func TestDecide_NamedAssets(t *testing.T) {
+	model, server := newTestModel(t, answerAll)
+	call := textCall(map[string]fantasy.Question{
+		"b": BoxQuestion{Instructions: fantasy.JSONText([]string{"find the <logo>"})},
+		"c": fantasy.ChoiceQuestion{Options: []fantasy.ChoiceOption{{Name: "one", Description: fantasy.JSONText(map[string]string{"photo": "see poster"})}}},
+	})
+	call.Input = []fantasy.MessagePart{fantasy.TextPart{Text: `{"main":"\u0063amera"}`}}
+	call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{StructuredState: new(true), Assets: map[string]fantasy.FilePart{
+		"camera": pngPart("same"), "<logo>": pngPart("same"), "poster": pngPart("poster"),
+	}})
+	_, err := model.Decide(t.Context(), call)
+	require.NoError(t, err)
+	r := server.last(t)
+	require.Equal(t, "true", r.header.Get(imagesHeader))
+	require.Len(t, r.parts, 4)
+	require.JSONEq(t, `{"<logo>":{"type":"image","part":"image-0"},"camera":{"type":"image","part":"image-1"},"poster":{"type":"image","part":"image-2"}}`, string(r.fields(t)["assets"]))
+	for i, want := range []string{"same", "same", "poster"} {
+		require.Equal(t, recordedPart{fmt.Sprintf("image-%d", i), "image/png", []byte(want)}, r.parts[i+1])
+	}
+}
+
+func TestDecide_NamedAssetCollisions(t *testing.T) {
+	model, server := newTestModel(t, answerAll)
+	for _, key := range []string{"image_", "long-" + imageRef("auto")} {
+		call := noulCall()
+		call.Input = []fantasy.MessagePart{pngPart("auto"), fantasy.TextPart{Text: "see " + key}}
+		call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{Assets: map[string]fantasy.FilePart{key: pngPart("manual")}})
+		_, err := model.Decide(t.Context(), call)
+		require.NoError(t, err)
+		fields := server.last(t).fields(t)
+		var state string
+		require.NoError(t, json.Unmarshal(fields["state"], &state))
+		ref, _, _ := strings.Cut(state, "\n\n")
+		require.NotContains(t, ref, key)
+		require.NotContains(t, key, ref)
+		var assets map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(fields["assets"], &assets))
+		require.Contains(t, assets, ref)
+		require.Contains(t, assets, key)
 	}
 }
 
@@ -289,8 +385,8 @@ func TestDecide_Input(t *testing.T) {
 		fields := server.last(t).fields(t)
 		require.JSONEq(t, `"before\n\n`+first+`\n\nbetween\n\n`+second+`\n\nafter"`, string(fields["state"]))
 		require.JSONEq(t, `{
-			"`+first+`": {"type": "image", "format": "png", "data_base64": "`+base64.StdEncoding.EncodeToString([]byte("first image"))+`"},
-			"`+second+`": {"type": "image", "format": "jpeg", "data_base64": "`+base64.StdEncoding.EncodeToString([]byte("second image"))+`"}
+			"`+first+`": {"type": "image", "part": "image-0"},
+			"`+second+`": {"type": "image", "part": "image-1"}
 		}`, string(fields["assets"]))
 	})
 
@@ -329,7 +425,7 @@ func TestDecide_Input(t *testing.T) {
 		require.JSONEq(t, `"`+ref+`\n\n`+ref+`"`, string(fields["state"]))
 		require.JSONEq(
 			t,
-			`{"`+ref+`": {"type": "image", "format": "png", "data_base64": "`+base64.StdEncoding.EncodeToString([]byte("same"))+`"}}`,
+			`{"`+ref+`": {"type": "image", "part": "image-0"}}`,
 			string(fields["assets"]),
 		)
 	})
@@ -342,7 +438,8 @@ func TestDecide_Input(t *testing.T) {
 		call.Input = []fantasy.MessagePart{fantasy.FilePart{Data: []byte("photo"), MediaType: "image/jpg"}}
 		_, err := model.Decide(t.Context(), call)
 		require.NoError(t, err)
-		require.Contains(t, string(server.last(t).fields(t)["assets"]), `"format":"jpeg"`)
+		require.Len(t, server.last(t).parts, 2)
+		require.Equal(t, "image/jpeg", server.last(t).parts[1].contentType)
 	})
 
 	t.Run("text only input has no assets", func(t *testing.T) {
@@ -354,7 +451,7 @@ func TestDecide_Input(t *testing.T) {
 		require.NotContains(t, server.last(t).fields(t), "assets")
 	})
 
-	t.Run("the body is identical for identical input", func(t *testing.T) {
+	t.Run("the request JSON is identical for identical input", func(t *testing.T) {
 		t.Parallel()
 
 		model, server := newTestModel(t, answerAll)

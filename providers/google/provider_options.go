@@ -3,6 +3,7 @@ package google
 
 import (
 	"encoding/json"
+	"time"
 
 	"charm.land/fantasy"
 )
@@ -11,7 +12,9 @@ import (
 const (
 	TypeProviderOptions          = Name + ".options"
 	TypeProviderImageOptions     = Name + ".image_options"
+	TypeProviderFileOptions      = Name + ".file_options"
 	TypeProviderEmbeddingOptions = Name + ".embedding_options"
+	TypeEmbeddingMetadata        = Name + ".embedding_metadata"
 	TypeReasoningMetadata        = Name + ".reasoning_metadata"
 )
 
@@ -31,8 +34,22 @@ func init() {
 		}
 		return &v, nil
 	})
+	fantasy.RegisterProviderType(TypeProviderFileOptions, func(data []byte) (fantasy.ProviderOptionsData, error) {
+		var v ProviderFileOptions
+		if err := json.Unmarshal(data, &v); err != nil {
+			return nil, err
+		}
+		return &v, nil
+	})
 	fantasy.RegisterProviderType(TypeProviderEmbeddingOptions, func(data []byte) (fantasy.ProviderOptionsData, error) {
 		var v EmbeddingProviderOptions
+		if err := json.Unmarshal(data, &v); err != nil {
+			return nil, err
+		}
+		return &v, nil
+	})
+	fantasy.RegisterProviderType(TypeEmbeddingMetadata, func(data []byte) (fantasy.ProviderOptionsData, error) {
+		var v EmbeddingProviderMetadata
 		if err := json.Unmarshal(data, &v); err != nil {
 			return nil, err
 		}
@@ -196,6 +213,50 @@ func NewImageProviderOptions(opts *ImageProviderOptions) fantasy.ProviderOptions
 	return fantasy.ProviderOptions{Name: opts}
 }
 
+// ProviderFileOptions tune how a Gemini decision model reads one file part.
+type ProviderFileOptions struct {
+	Resolution *string `json:"resolution,omitempty"` // NOTE: low, medium, high or ultra_high for images, video and documents.
+	// NOTE: The Decisions API takes audio and video offsets as seconds, e.g. "10.5s".
+	StartOffset *time.Duration `json:"start_offset,omitempty"`
+	EndOffset   *time.Duration `json:"end_offset,omitempty"`
+	FPS         *float64       `json:"fps,omitempty"` // NOTE: Video only.
+	// NOTE: Document pages are 1-indexed and both endpoints are inclusive.
+	StartPage    *int    `json:"start_page,omitempty"`
+	EndPage      *int    `json:"end_page,omitempty"`
+	SheetIndex   *int    `json:"sheet_index,omitempty"`   // NOTE: Sheets are 1-indexed in workbook order.
+	VisibleCells *string `json:"visible_cells,omitempty"` // NOTE: Spreadsheet range in A1 notation.
+}
+
+func (o *ProviderFileOptions) Options() {}
+
+func (o ProviderFileOptions) MarshalJSON() ([]byte, error) {
+	type plain ProviderFileOptions
+	return fantasy.MarshalProviderType(TypeProviderFileOptions, plain(o))
+}
+
+func (o *ProviderFileOptions) UnmarshalJSON(data []byte) error {
+	type plain ProviderFileOptions
+	var p struct {
+		plain
+		Data *plain `json:"data"`
+	}
+	if err := fantasy.UnmarshalProviderType(data, &p); err != nil {
+		return err
+	}
+	if p.Data != nil {
+		p.plain = *p.Data
+	}
+	*o = ProviderFileOptions(p.plain)
+	return nil
+}
+
+func NewProviderFileOptions(o *ProviderFileOptions) fantasy.ProviderOptions {
+	if o == nil {
+		return fantasy.ProviderOptions{}
+	}
+	return fantasy.ProviderOptions{Name: o}
+}
+
 // Task types for EmbeddingProviderOptions.TaskType.
 const (
 	TaskTypeRetrievalQuery     = "RETRIEVAL_QUERY"
@@ -225,6 +286,8 @@ type EmbeddingProviderOptions struct {
 	// AudioTrackExtraction embeds the audio track of video inputs. Vertex only:
 	// the Gemini API backend rejects it before the request is sent.
 	AudioTrackExtraction *bool `json:"audio_track_extraction"`
+	// NOTE: Vertex only; when unset the service default applies.
+	AutoTruncate *bool `json:"auto_truncate,omitempty"`
 }
 
 // Options implements the ProviderOptionsData interface for EmbeddingProviderOptions.
@@ -260,6 +323,40 @@ func NewEmbeddingProviderOptions(opts *EmbeddingProviderOptions) fantasy.Provide
 		return fantasy.ProviderOptions{}
 	}
 	return fantasy.ProviderOptions{Name: opts}
+}
+
+type EmbeddingProviderMetadata struct {
+	BillableCharacterCount *int64                     `json:"billable_character_count,omitempty"`
+	Inputs                 []EmbeddingInputStatistics `json:"inputs,omitempty"`
+}
+
+type EmbeddingInputStatistics struct {
+	TokenCount *int64           `json:"token_count,omitempty"` // NOTE: Nil when the service did not report a count.
+	Truncated  bool             `json:"truncated"`
+	Modalities map[string]int64 `json:"modalities,omitempty"`
+}
+
+func (m *EmbeddingProviderMetadata) Options() {}
+
+func (m EmbeddingProviderMetadata) MarshalJSON() ([]byte, error) {
+	type plain EmbeddingProviderMetadata
+	return fantasy.MarshalProviderType(TypeEmbeddingMetadata, plain(m))
+}
+
+func (m *EmbeddingProviderMetadata) UnmarshalJSON(data []byte) error {
+	type plain EmbeddingProviderMetadata
+	var p struct {
+		plain
+		Data *plain `json:"data"`
+	}
+	if err := fantasy.UnmarshalProviderType(data, &p); err != nil {
+		return err
+	}
+	if p.Data != nil {
+		p.plain = *p.Data
+	}
+	*m = EmbeddingProviderMetadata(p.plain)
+	return nil
 }
 
 // ParseOptions parses provider options from a map for the Google provider.

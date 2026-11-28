@@ -35,6 +35,10 @@ type DecisionProviderOptions struct {
 	// LongContext opts in to long inputs by sending the
 	// TypeSafe-Danger-Zone-Long-Context header.
 	LongContext *bool `json:"long_context,omitempty"`
+	// StructuredState sends Input as structured state. Input must be one TextPart holding a JSON object or array.
+	StructuredState *bool `json:"structured_state,omitempty"`
+	// Assets are images you reference yourself: write a key anywhere in Input text, instructions or criteria.
+	Assets map[string]fantasy.FilePart `json:"assets,omitempty"`
 }
 
 // Options implements the ProviderOptions interface.
@@ -49,11 +53,39 @@ func (o DecisionProviderOptions) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON implements custom JSON unmarshaling with type info for DecisionProviderOptions.
 func (o *DecisionProviderOptions) UnmarshalJSON(data []byte) error {
 	type plain DecisionProviderOptions
-	var p plain
+	var wrapped struct {
+		Type string          `json:"type"`
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(data, &wrapped); err != nil {
+		return err
+	}
+	// NOTE: Direct decoding sees the envelope; the registry passes only its data.
+	if wrapped.Type == TypeProviderDecisionOptions {
+		data = wrapped.Data
+	}
+	var p struct {
+		plain
+		Assets map[string]json.RawMessage `json:"assets"`
+	}
 	if err := fantasy.UnmarshalProviderType(data, &p); err != nil {
 		return err
 	}
-	*o = DecisionProviderOptions(p)
+	if p.Assets != nil {
+		p.plain.Assets = make(map[string]fantasy.FilePart, len(p.Assets))
+	}
+	for key, raw := range p.Assets {
+		part, err := fantasy.UnmarshalMessagePart(raw)
+		if err != nil {
+			return invalidArgumentf("asset %q: %v", key, err)
+		}
+		file, ok := part.(fantasy.FilePart)
+		if !ok {
+			return invalidArgumentf("asset %q must be a FilePart", key)
+		}
+		p.plain.Assets[key] = file
+	}
+	*o = DecisionProviderOptions(p.plain)
 	return nil
 }
 
