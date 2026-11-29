@@ -205,7 +205,7 @@ func (c DecisionCall) Validate() error {
 			return invalidArgument("question name %q must be valid UTF-8", name)
 		}
 		if err := validateQuestion(c.Questions[name]); err != nil {
-			return invalidArgument("question %q: %v", name, err)
+			return &Error{Title: "invalid argument", Message: fmt.Sprintf("question %q: %v", name, err), Cause: err}
 		}
 	}
 	return nil
@@ -241,8 +241,6 @@ func validateDecisionInputPart(part MessagePart) error {
 
 func validateQuestion(question Question) error {
 	switch q := question.(type) {
-	case nil:
-		return errors.New("question is nil")
 	case *NoulQuestion:
 		return errors.New("pass NoulQuestion by value, not a pointer")
 	case *ChoiceQuestion:
@@ -256,6 +254,9 @@ func validateQuestion(question Question) error {
 	case ScoreQuestion:
 		return validateScoreQuestion(q)
 	default:
+		if nilOrNilPointer(q) {
+			return errors.New("question is nil")
+		}
 		return nil
 	}
 }

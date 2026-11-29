@@ -119,6 +119,24 @@ func TestProvider(t *testing.T) {
 		require.Equal(t, 1, server.count())
 	})
 
+	t.Run("redirects follow only the caller's policy", func(t *testing.T) {
+		t.Parallel()
+		_, target := newTestModel(t, answerAll)
+		redirect := respond(http.StatusTemporaryRedirect, "redirect", "Location", target.url)
+		model, _ := newTestModel(t, redirect)
+		call := imageCall(fantasy.NoulQuestion{})
+		_, err := model.Decide(t.Context(), call)
+		require.Zero(t, target.count(), "the default client must not replay the request")
+		var pe *fantasy.ProviderError
+		require.ErrorAs(t, err, &pe)
+		require.Equal(t, http.StatusTemporaryRedirect, pe.StatusCode)
+
+		model, _ = newTestModel(t, redirect, WithHTTPClient(&http.Client{}))
+		_, err = model.Decide(t.Context(), call)
+		require.NoError(t, err)
+		require.Equal(t, 1, target.count())
+	})
+
 	t.Run("uses the configured HTTP client", func(t *testing.T) {
 		t.Parallel()
 
@@ -215,7 +233,7 @@ func TestBoxDecisionJSONRoundTrip(t *testing.T) {
 
 func TestAssetOptionsJSON(t *testing.T) {
 	options := DecisionProviderOptions{StructuredState: new(true), Assets: map[string]fantasy.FilePart{
-		"photo": {Data: []byte{0, 255, 17}, MediaType: "image/jpeg", Filename: "photo.jpg"},
+		"photo": {Data: []byte(jpegHeader), MediaType: "image/jpeg", Filename: "photo.jpg"},
 	}}
 	data, err := json.Marshal(options)
 	require.NoError(t, err)
@@ -268,6 +286,15 @@ func TestProviderOptionsJSON(t *testing.T) {
 		data, err := json.Marshal(NewDecisionProviderOptions(&DecisionProviderOptions{}))
 		require.NoError(t, err)
 		require.JSONEq(t, `{"typesafe":{"type":"typesafe.decision_options","data":{}}}`, string(data))
+	})
+
+	t.Run("direct metadata round trip", func(t *testing.T) {
+		metadata := ProviderMetadata{RequestID: "req_direct"}
+		data, err := json.Marshal(metadata)
+		require.NoError(t, err)
+		var decoded ProviderMetadata
+		require.NoError(t, json.Unmarshal(data, &decoded))
+		require.Equal(t, metadata, decoded)
 	})
 
 	t.Run("metadata round trip", func(t *testing.T) {

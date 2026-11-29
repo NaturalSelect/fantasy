@@ -110,7 +110,7 @@ func TestImageModel_Generate(t *testing.T) {
 			Prompt:          "a cat",
 			N:               &n,
 			Size:            "1024x1024",
-			ProviderOptions: NewImageProviderOptions(&ImageProviderOptions{Quality: &quality}),
+			ProviderOptions: NewImageProviderOptions(&ImageProviderOptions{Quality: &quality, Moderation: new("low")}),
 		})
 		require.NoError(t, err)
 
@@ -121,6 +121,7 @@ func TestImageModel_Generate(t *testing.T) {
 		require.Equal(t, "1024x1024", body["size"])
 		require.EqualValues(t, 2, body["n"])
 		require.Equal(t, "low", body["quality"])
+		require.Equal(t, "low", body["moderation"])
 		require.NotContains(t, body, "response_format")
 
 		require.Len(t, response.Images, 2)
@@ -531,11 +532,11 @@ func TestImageModel_Generate_Edit(t *testing.T) {
 
 		settings := make([]string, 0, len(response.Warnings))
 		for _, warning := range response.Warnings {
+			require.Equal(t, fantasy.CallWarningTypeUnsupportedSetting, warning.Type)
 			settings = append(settings, warning.Setting)
 		}
 		form := request.multipartForm(t)
-		require.Equal(t, []string{"low"}, form.Value["moderation"])
-		require.ElementsMatch(t, []string{"style"}, settings)
+		require.ElementsMatch(t, []string{"style", "moderation"}, settings)
 		for _, setting := range settings {
 			require.NotContains(t, form.Value, setting)
 			require.NotContains(t, form.File, setting)

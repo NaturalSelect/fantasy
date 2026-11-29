@@ -14,41 +14,62 @@ env:
   UPSTREAM_REPO: charmbracelet/fantasy
   UPSTREAM_PR: "407"
 
-permissions:
-  contents: write
-
 concurrency:
-  group: upstream-pr-pick
+  group: upstream-main-publish
   cancel-in-progress: false
 
 jobs:
-  pick:
+  test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commits: ${{ steps.pr.outputs.commits }}
+      upstream_sha: ${{ steps.pick.outputs.upstream_sha }}
+      pick_date: ${{ steps.pick.outputs.pick_date }}
+      tested_head: ${{ steps.pick.outputs.head }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
 
-      - name: Cherry-pick missing upstream commits
-        id: pick
+      - name: Read upstream PR commits
+        id: pr
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-
-          git fetch --no-tags "https://github.com/${UPSTREAM_REPO}.git" \
-            "+refs/pull/${UPSTREAM_PR}/head:refs/remotes/upstream/pr-${UPSTREAM_PR}"
-
-          # NOTE: The PR commit list comes from the API because diffing against upstream main is empty once the PR is merged.
+          # The PR API retains the commit list even after upstream merges it.
           commits=$(gh api --paginate "repos/${UPSTREAM_REPO}/pulls/${UPSTREAM_PR}/commits" --jq '.[].sha')
           if [ -z "$commits" ]; then
             echo "::error title=No commits::The API returned no commits for ${UPSTREAM_REPO}#${UPSTREAM_PR}."
             exit 1
           fi
+          {
+            echo 'commits<<EOF'
+            echo "$commits"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cherry-pick missing upstream PR commits
+        id: pick
+        env:
+          SOURCE_REF: refs/pull/${{ env.UPSTREAM_PR }}/head
+          PR_COMMITS: ${{ steps.pr.outputs.commits }}
+        run: &pick |
+          set -euo pipefail
+          git fetch --no-tags "https://github.com/${UPSTREAM_REPO}.git" "$SOURCE_REF"
+          upstream_sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+          mapfile -t commits <<< "$PR_COMMITS"
+          if [[ "${commits[-1]}" != "$upstream_sha" ]]; then
+            echo "::error::The PR commit list does not end at the fetched PR head. Review the PR and retry."
+            exit 1
+          fi
 
           missing=()
-          for sha in $commits; do
+          for sha in "${commits[@]}"; do
             if git merge-base --is-ancestor "$sha" HEAD; then
               continue
             fi
@@ -62,10 +83,11 @@ jobs:
             echo "All commits of ${UPSTREAM_REPO}#${UPSTREAM_PR} are already present."
             exit 0
           fi
-
-          echo "Missing ${#missing[@]} commit(s):"
           git log --no-walk=unsorted --oneline "${missing[@]}"
 
+          # A fixed committer date lets publish reproduce the tested commit ID.
+          GIT_COMMITTER_DATE=${GIT_COMMITTER_DATE:-$(date -u +%FT%TZ)}
+          export GIT_COMMITTER_DATE
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if ! git cherry-pick -x "${missing[@]}"; then
@@ -73,22 +95,50 @@ jobs:
             echo "::error title=Cherry-pick failed::Could not apply ${UPSTREAM_REPO}#${UPSTREAM_PR} cleanly. Resolve it by hand."
             exit 1
           fi
+          {
+            echo "upstream_sha=$upstream_sha"
+            echo "pick_date=$GIT_COMMITTER_DATE"
+            echo "head=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
 
-          echo "picked=true" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/setup-go@v7
-        if: steps.pick.outputs.picked == 'true'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.pick.outputs.head != ''
         with:
           go-version-file: ./go.mod
+          cache: false
 
-      - name: Build and test before pushing
-        if: steps.pick.outputs.picked == 'true'
+      - name: Build and test
+        if: steps.pick.outputs.head != ''
         run: |
           go build ./...
           go test ./... -count=1 -timeout=30m
 
-      - name: Push
-        if: steps.pick.outputs.picked == 'true'
+  publish:
+    needs: test
+    if: needs.test.outputs.tested_head != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Replay the verified PR revision
         env:
+          SOURCE_REF: ${{ needs.test.outputs.upstream_sha }}
+          PR_COMMITS: ${{ needs.test.outputs.commits }}
+          GIT_COMMITTER_DATE: ${{ needs.test.outputs.pick_date }}
+        run: *pick
+
+      - name: Push only the tested commit
+        env:
+          TESTED_HEAD: ${{ needs.test.outputs.tested_head }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: git push origin "HEAD:refs/heads/${DEFAULT_BRANCH}"
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$TESTED_HEAD" ]]; then
+            echo "::error::Replayed HEAD differs from the tested commit. Retry from the current main."
+            exit 1
+          fi
+          git push origin "HEAD:refs/heads/${DEFAULT_BRANCH}"

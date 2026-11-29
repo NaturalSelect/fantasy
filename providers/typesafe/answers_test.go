@@ -3,6 +3,7 @@ package typesafe
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"charm.land/fantasy"
@@ -94,7 +95,7 @@ func TestDecide_Answers(t *testing.T) {
 	t.Run("noul has no confidence", func(t *testing.T) {
 		t.Parallel()
 
-		model, _ := newTestModel(t, respond(http.StatusOK, `{"model":"jev-latest","answers":{"q":{"type":"noul","noul":0.98,"confidence":0.7}}}`))
+		model, _ := newTestModel(t, respond(http.StatusOK, `{"model":"jev-latest","usage":{"input_tokens":0,"output_tokens":0},"answers":{"q":{"type":"noul","noul":0.98,"confidence":0.7}}}`))
 		response, err := model.Decide(t.Context(), noulCall())
 		require.NoError(t, err)
 
@@ -120,7 +121,7 @@ func TestDecide_Answers(t *testing.T) {
 				t.Parallel()
 
 				model, _ := newTestModel(t, respond(http.StatusOK,
-					`{"model":"m","answers":{"q":{"type":"box","box":{"top":0,"bottom":1,"left":0,"right":1},`+tt.confidence+`}}}`))
+					`{"model":"m","usage":{"input_tokens":0,"output_tokens":0},"answers":{"q":{"type":"box","box":{"top":0,"bottom":1,"left":0,"right":1},`+tt.confidence+`}}}`))
 				call := imageCall(BoxQuestion{})
 				response, err := model.Decide(t.Context(), call)
 				require.NoError(t, err)
@@ -136,25 +137,39 @@ func TestDecide_Answers(t *testing.T) {
 		t.Parallel()
 
 		tests := []struct {
-			name  string
-			usage string
-			want  fantasy.Usage
+			name    string
+			usage   string
+			want    fantasy.Usage
+			wantErr string
 		}{
 			{name: "max total", usage: `"usage":{"input_tokens":9223372036854775806,"output_tokens":1}`, want: fantasy.Usage{InputTokens: 9223372036854775806, OutputTokens: 1, TotalTokens: 9223372036854775807}},
 			{name: "both counts", usage: `"usage":{"input_tokens":120,"output_tokens":12}`, want: fantasy.Usage{InputTokens: 120, OutputTokens: 12, TotalTokens: 132}},
-			{name: "usage missing", usage: `"other":1`, want: fantasy.Usage{}},
-			{name: "usage null", usage: `"usage":null`, want: fantasy.Usage{}},
-			{name: "usage empty", usage: `"usage":{}`, want: fantasy.Usage{}},
-			{name: "count null", usage: `"usage":{"input_tokens":null,"output_tokens":7}`, want: fantasy.Usage{OutputTokens: 7, TotalTokens: 7}},
-			{name: "count missing", usage: `"usage":{"input_tokens":5}`, want: fantasy.Usage{InputTokens: 5, TotalTokens: 5}},
+			{name: "explicit zeros", usage: `"usage":{"input_tokens":0,"output_tokens":0}`, want: fantasy.Usage{}},
+			{name: "usage missing", wantErr: "response must have usage"},
+			{name: "usage null", usage: `"usage":null`, wantErr: "response must have usage"},
+			{name: "input null", usage: `"usage":{"input_tokens":null,"output_tokens":7}`, wantErr: "usage must have input_tokens"},
+			{name: "input missing", usage: `"usage":{"output_tokens":7}`, wantErr: "usage must have input_tokens"},
+			{name: "output null", usage: `"usage":{"input_tokens":5,"output_tokens":null}`, wantErr: "usage must have output_tokens"},
+			{name: "output missing", usage: `"usage":{"input_tokens":5}`, wantErr: "usage must have output_tokens"},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
 				t.Parallel()
 
-				model, _ := newTestModel(t, respond(http.StatusOK,
-					`{"model":"m","answers":{"q":{"type":"noul","noul":0.1}},`+tt.usage+`}`))
+				body := `{"model":"m","answers":{"q":{"type":"noul","noul":0.1}}`
+				if tt.usage != "" {
+					body += "," + tt.usage
+				}
+				model, _ := newTestModel(t, respond(http.StatusOK, body+"}"))
 				response, err := model.Decide(t.Context(), noulCall())
+				if tt.wantErr != "" {
+					var invalid *fantasy.Error
+					require.ErrorAs(t, err, &invalid)
+					require.Equal(t, "invalid response", invalid.Title)
+					require.Equal(t, tt.wantErr, invalid.Message)
+					require.Nil(t, response)
+					return
+				}
 				require.NoError(t, err)
 				require.Equal(t, tt.want, response.Usage)
 			})
@@ -164,7 +179,7 @@ func TestDecide_Answers(t *testing.T) {
 	t.Run("request id metadata", func(t *testing.T) {
 		t.Parallel()
 
-		body := `{"model":"m","answers":{"q":{"type":"noul","noul":0.1}}}`
+		body := `{"model":"m","usage":{"input_tokens":0,"output_tokens":0},"answers":{"q":{"type":"noul","noul":0.1}}}`
 
 		model, _ := newTestModel(t, respond(http.StatusOK, body, "x-typesafe-request-id", "req_abc"))
 		response, err := model.Decide(t.Context(), noulCall())
@@ -181,7 +196,7 @@ func TestDecide_Answers(t *testing.T) {
 		t.Parallel()
 
 		provider, _ := newTestProvider(t, respond(http.StatusOK,
-			`{"answers":{"q":{"type":"noul","noul":0.1},"unasked":{"type":"unknown"}}}`))
+			`{"usage":{"input_tokens":0,"output_tokens":0},"answers":{"q":{"type":"noul","noul":0.1},"unasked":{"type":"unknown"}}}`))
 		model, err := provider.DecisionModel(t.Context(), "requested-alias")
 		require.NoError(t, err)
 		response, err := model.Decide(t.Context(), noulCall())
@@ -274,12 +289,46 @@ func TestAnswerMatchesQuestion(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) { requireInvalidAnswer(t, tt.question, tt.answer) })
 	}
-	got, err := toAnswer("q", choice, []byte(`{"type":"choice","choice":"a","confidence":0.8,"probabilities":{"a":0.8,"b":0.1}}`))
+	got, err := toAnswer("q", choice, []byte(`{"type":"choice","choice":"a","confidence":0,"probabilities":{"a":0.5,"b":0.5}}`))
 	require.NoError(t, err)
-	require.Equal(t, fantasy.ChoiceAnswer{Choice: "a", Confidence: new(0.8), Probabilities: map[string]float64{"a": 0.8, "b": 0.1}}, got)
-	got, err = toAnswer("q", score, []byte(`{"type":"score","score":0.5,"confidence":0,"probabilities":{"0":1,"1":1}}`))
+	require.Equal(t, fantasy.ChoiceAnswer{Choice: "a", Confidence: new(0.0), Probabilities: map[string]float64{"a": 0.5, "b": 0.5}}, got)
+	got, err = toAnswer("q", score, []byte(`{"type":"score","score":0.5,"confidence":0,"probabilities":{"0":0.5,"1":0.499},"legend":{"0":[],"1":{"example":1}}}`))
 	require.NoError(t, err)
-	require.Equal(t, fantasy.ScoreAnswer{Score: 0.5, Confidence: new(0.0), Probabilities: map[int]float64{0: 1, 1: 1}, Legend: map[int]string{0: "low", 1: "high"}}, got)
+	require.Equal(t, fantasy.ScoreAnswer{Score: 0.5, Confidence: new(0.0), Probabilities: map[int]float64{0: 0.5, 1: 0.499}, Legend: map[int]string{0: "low", 1: "high"}}, got)
+}
+
+func TestAnswerConsistency(t *testing.T) {
+	choice := fantasy.ChoiceQuestion{Options: []fantasy.ChoiceOption{{Name: "a"}, {Name: "b"}}}
+	score := fantasy.ScoreQuestion{Levels: []fantasy.ScoreLevel{{Label: "low"}, {Label: "high"}}}
+	const choiceAnswer = `{"type":"choice","choice":"a","confidence":1,"probabilities":{"a":1,"b":0}}`
+	const scoreAnswer = `{"type":"score","score":0,"confidence":1,"probabilities":{"0":1,"1":0},"legend":{"0":"low","1":"high"}}`
+	for _, tt := range []struct {
+		name                 string
+		q                    fantasy.Question
+		base, from, to, want string
+	}{
+		{"choice winner", choice, choiceAnswer, `"choice":"a"`, `"choice":"b"`, "does not have the highest probability"},
+		{"choice total", choice, choiceAnswer, `"a":1`, `"a":0.5`, "probabilities must sum to approximately 1"},
+		{"score total", score, scoreAnswer, `"1":0`, `"1":1`, "probabilities must sum to approximately 1"},
+		{"score mean", score, scoreAnswer, `"score":0`, `"score":1`, "score does not match the probability-weighted average"},
+		{"legend missing", score, scoreAnswer, `,"legend":{"0":"low","1":"high"}`, ``, "legend entry for every level"},
+		{"legend null", score, scoreAnswer, `{"0":"low","1":"high"}`, `null`, "legend entry for every level"},
+		{"legend missing key", score, scoreAnswer, `,"1":"high"`, ``, "legend entry for every level"},
+		{"legend extra key", score, scoreAnswer, `"1":"high"`, `"1":"high","2":"extra"`, "legend entry for every level"},
+		{"legend wrong key", score, scoreAnswer, `"1":"high"`, `"01":"high"`, "legend entry for every level"},
+		{"legend boolean", score, scoreAnswer, `"high"`, `true`, "legend level 1 must be a string, object, or array"},
+		{"legend number", score, scoreAnswer, `"high"`, `7`, "legend level 1 must be a string, object, or array"},
+		{"legend null value", score, scoreAnswer, `"high"`, `null`, "legend level 1 must be a string, object, or array"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := strings.Replace(tt.base, tt.from, tt.to, 1)
+			_, err := toAnswer("q", tt.q, []byte(raw))
+			var invalid *fantasy.Error
+			require.ErrorAs(t, err, &invalid)
+			require.Equal(t, "invalid response", invalid.Title)
+			require.Contains(t, invalid.Message, tt.want)
+		})
+	}
 }
 
 func TestDecide_InvalidResponse(t *testing.T) {
@@ -294,8 +343,8 @@ func TestDecide_InvalidResponse(t *testing.T) {
 		{name: "duplicate answer", call: noulCall(), body: `{"answers":{"q":{"type":"noul","noul":0},"\u0071":{"type":"noul","noul":1}}}`, want: "duplicate"},
 		{name: "duplicate answer field", call: noulCall(), body: `{"answers":{"q":{"type":"noul","noul":0,"noul":1}}}`, want: "duplicate"},
 		{name: "usage overflow", call: noulCall(), body: `{"answers":{"q":{"type":"noul","noul":1}},"usage":{"input_tokens":9223372036854775807,"output_tokens":1}}`, want: "usage"},
-		{name: "negative input usage", call: noulCall(), body: `{"answers":{"q":{"type":"noul","noul":1}},"usage":{"input_tokens":-1}}`, want: "usage"},
-		{name: "negative output usage", call: noulCall(), body: `{"answers":{"q":{"type":"noul","noul":1}},"usage":{"output_tokens":-1}}`, want: "usage"},
+		{name: "negative input usage", call: noulCall(), body: `{"answers":{"q":{"type":"noul","noul":1}},"usage":{"input_tokens":-1,"output_tokens":0}}`, want: "nonnegative"},
+		{name: "negative output usage", call: noulCall(), body: `{"answers":{"q":{"type":"noul","noul":1}},"usage":{"input_tokens":0,"output_tokens":-1}}`, want: "nonnegative"},
 		{name: "missing answer", call: noulCall(), body: `{"model":"m","answers":{}}`, want: `no answer for question "q"`},
 		{name: "answers missing", call: noulCall(), body: `{"model":"m"}`, want: `no answer for question "q"`},
 		{name: "null answer", call: noulCall(), body: `{"model":"m","answers":{"q":null}}`, want: `has type ""`},

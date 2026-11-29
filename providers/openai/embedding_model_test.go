@@ -566,6 +566,22 @@ func TestEmbeddingModel_Embed_CompressionFallback(t *testing.T) {
 	require.Equal(t, []any{text, "world"}, server.requests[1].jsonBody(t)["input"])
 }
 
+func TestEmbeddingModel_Embed_CompressedBadRequest(t *testing.T) {
+	p, server := newEmbeddingTestProvider(t, http.StatusBadRequest, map[string]any{
+		"error": map[string]string{"message": "invalid input"},
+	}, WithRequestCompression())
+	model, err := p.EmbeddingModel(t.Context(), "embed")
+	require.NoError(t, err)
+	text := strings.Repeat("hello", requestCompressionMinBytes)
+	_, err = model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs(text)})
+	var providerErr *fantasy.ProviderError
+	require.ErrorAs(t, err, &providerErr)
+	require.Equal(t, http.StatusBadRequest, providerErr.StatusCode)
+	require.Equal(t, "invalid input", providerErr.Message)
+	require.Equal(t, 1, server.count())
+	require.Equal(t, "gzip", server.last(t).header.Get("Content-Encoding"))
+}
+
 func TestEmbeddingModel_Embed_RequestOverrides(t *testing.T) {
 	t.Parallel()
 

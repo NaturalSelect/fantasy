@@ -31,6 +31,9 @@ const (
 	maxChoiceOptions = 255
 	maxScoreLevels   = 10
 
+	// NOTE: TypeSafe documents approximate probabilities without specifying a rounding precision.
+	probabilityTolerance = 0.01
+
 	maxErrorBodyBytes    = 1 << 20
 	maxResponseBodyBytes = 8 << 20
 )
@@ -359,7 +362,7 @@ type textRenderer struct {
 
 const maxValueDepth = 64
 
-func scanValue(raw json.RawMessage, maxDepth int, visitString func(string)) error {
+func scanValue(raw json.RawMessage, maxDepth int, visitString func(value string, isKey bool)) error {
 	d := jsontext.NewDecoder(bytes.NewReader(raw))
 	for {
 		token, err := d.ReadToken()
@@ -373,7 +376,8 @@ func scanValue(raw json.RawMessage, maxDepth int, visitString func(string)) erro
 			}
 		case '"':
 			if visitString != nil {
-				visitString(token.String())
+				kind, n := d.StackIndex(d.StackDepth())
+				visitString(token.String(), kind == '{' && n%2 == 1)
 			}
 		}
 		if depth := d.StackDepth(); maxDepth > 0 && depth > maxDepth {
@@ -460,20 +464,21 @@ func invalidQuestion(name string, err error) error {
 type wireResponse struct {
 	Model   string                     `json:"model"`
 	Answers map[string]json.RawMessage `json:"answers"`
-	Usage   struct {
-		InputTokens  int64 `json:"input_tokens"`
-		OutputTokens int64 `json:"output_tokens"`
+	Usage   *struct {
+		InputTokens  *int64 `json:"input_tokens"`
+		OutputTokens *int64 `json:"output_tokens"`
 	} `json:"usage"`
 }
 
 type wireAnswer struct {
-	Type          fantasy.QuestionType `json:"type"`
-	Choice        *string              `json:"choice"`
-	Score         *float64             `json:"score"`
-	Noul          *float64             `json:"noul"`
-	Box           *wireBox             `json:"box"`
-	Confidence    wireConfidence       `json:"confidence"`
-	Probabilities wireProbabilities    `json:"probabilities"`
+	Type          fantasy.QuestionType       `json:"type"`
+	Choice        *string                    `json:"choice"`
+	Score         *float64                   `json:"score"`
+	Noul          *float64                   `json:"noul"`
+	Box           *wireBox                   `json:"box"`
+	Confidence    wireConfidence             `json:"confidence"`
+	Probabilities wireProbabilities          `json:"probabilities"`
+	Legend        map[string]json.RawMessage `json:"legend"`
 }
 
 type wireConfidence struct {
@@ -534,7 +539,16 @@ func toDecisionResponse(questions map[string]fantasy.Question, body []byte, mode
 		answers[name] = answer
 	}
 
-	input, output := wire.Usage.InputTokens, wire.Usage.OutputTokens
+	if wire.Usage == nil {
+		return nil, invalidResponsef("response must have usage")
+	}
+	if wire.Usage.InputTokens == nil {
+		return nil, invalidResponsef("usage must have input_tokens")
+	}
+	if wire.Usage.OutputTokens == nil {
+		return nil, invalidResponsef("usage must have output_tokens")
+	}
+	input, output := *wire.Usage.InputTokens, *wire.Usage.OutputTokens
 	if input < 0 || output < 0 || input > math.MaxInt64-output {
 		return nil, invalidResponsef("usage token counts must be nonnegative and their total must fit in int64")
 	}
@@ -582,16 +596,26 @@ func toAnswer(name string, question fantasy.Question, raw json.RawMessage) (fant
 		if !options[*wire.Choice] {
 			return nil, invalidResponsef("answer %q has unknown choice %q", name, *wire.Choice)
 		}
-		for key := range wire.Probabilities {
+		var total, highest float64
+		for _, key := range slices.Sorted(maps.Keys(wire.Probabilities)) {
+			probability := wire.Probabilities[key]
 			if !options[key] {
 				return nil, invalidResponsef("answer %q has probability for unknown choice %q", name, key)
 			}
+			total += probability
+			highest = max(highest, probability)
 		}
 		if len(wire.Probabilities) != len(options) {
 			return nil, invalidResponsef("answer %q must have a probability for every option", name)
 		}
 		if !inRange(wire.Confidence.value, 1) {
 			return nil, invalidResponsef("answer %q must have confidence in [0, 1]", name)
+		}
+		if total < 1-probabilityTolerance || total > 1+probabilityTolerance {
+			return nil, invalidResponsef("answer %q probabilities must sum to approximately 1", name)
+		}
+		if wire.Probabilities[*wire.Choice] < highest-probabilityTolerance {
+			return nil, invalidResponsef("answer %q choice %q does not have the highest probability", name, *wire.Choice)
 		}
 		return fantasy.ChoiceAnswer{Choice: *wire.Choice, Probabilities: wire.Probabilities, Confidence: wire.Confidence.value}, nil
 	case fantasy.ScoreQuestion:
@@ -601,13 +625,17 @@ func toAnswer(name string, question fantasy.Question, raw json.RawMessage) (fant
 		if !inRange(wire.Score, float64(len(q.Levels)-1)) {
 			return nil, invalidResponsef("answer %q has score outside the requested levels", name)
 		}
+		var total, weighted float64
 		probabilities := make(map[int]float64, len(wire.Probabilities))
-		for key, probability := range wire.Probabilities {
+		for _, key := range slices.Sorted(maps.Keys(wire.Probabilities)) {
+			probability := wire.Probabilities[key]
 			level, err := strconv.Atoi(key)
 			if err != nil || strconv.Itoa(level) != key || level < 0 || level >= len(q.Levels) {
 				return nil, invalidResponsef("answer %q has invalid probability level %q", name, key)
 			}
 			probabilities[level] = probability
+			total += probability
+			weighted += float64(level) * probability
 		}
 		if len(probabilities) != len(q.Levels) {
 			return nil, invalidResponsef("answer %q must have a probability for every level", name)
@@ -615,8 +643,26 @@ func toAnswer(name string, question fantasy.Question, raw json.RawMessage) (fant
 		if !inRange(wire.Confidence.value, 1) {
 			return nil, invalidResponsef("answer %q must have confidence in [0, 1]", name)
 		}
+		if total < 1-probabilityTolerance || total > 1+probabilityTolerance {
+			return nil, invalidResponsef("answer %q probabilities must sum to approximately 1", name)
+		}
+		if math.Abs(*wire.Score-weighted) > probabilityTolerance*float64(len(q.Levels)-1) {
+			return nil, invalidResponsef("answer %q score does not match the probability-weighted average", name)
+		}
+		if len(wire.Legend) != len(q.Levels) {
+			return nil, invalidResponsef("answer %q must have a legend entry for every level", name)
+		}
 		legend := make(map[int]string, len(q.Levels))
 		for i, level := range q.Levels {
+			entry, ok := wire.Legend[strconv.Itoa(i)]
+			if !ok {
+				return nil, invalidResponsef("answer %q must have a legend entry for every level", name)
+			}
+			switch jsontext.Value(entry).Kind() {
+			case '"', '{', '[':
+			default:
+				return nil, invalidResponsef("answer %q legend level %d must be a string, object, or array", name, i)
+			}
 			legend[i] = level.Label
 		}
 		return fantasy.ScoreAnswer{Score: *wire.Score, Probabilities: probabilities, Legend: legend, Confidence: wire.Confidence.value}, nil

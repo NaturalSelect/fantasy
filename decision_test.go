@@ -18,6 +18,10 @@ type boxAnswer struct{ Top float64 }
 
 func (boxAnswer) GetType() QuestionType { return "box" }
 
+type pointerDecisionValue struct{}
+
+func (*pointerDecisionValue) GetType() QuestionType { return "test.pointer" }
+
 type failingText struct{}
 
 func (failingText) DecisionText() (string, error) { return "", errors.New("boom") }
@@ -228,6 +232,11 @@ func TestDecisionCall_Validate(t *testing.T) {
 			wantErr: `question "x": question is nil`,
 		},
 		{
+			name:    "typed nil custom question",
+			mutate:  func(c *DecisionCall) { c.Questions["x"] = (*pointerDecisionValue)(nil) },
+			wantErr: `question "x": question is nil`,
+		},
+		{
 			name: "choice without options",
 			mutate: func(c *DecisionCall) {
 				c.Questions["x"] = ChoiceQuestion{}
@@ -329,6 +338,17 @@ func TestDecisionCall_Validate(t *testing.T) {
 			require.Equal(t, "invalid argument", fantasyErr.Title)
 		})
 	}
+}
+
+func TestDecisionCall_ValidateQuestionCause(t *testing.T) {
+	t.Parallel()
+
+	cause := errors.New("cannot render instructions")
+	call := validDecisionCall()
+	call.Questions["tone"] = NoulQuestion{Instructions: customStructuredText{err: cause}}
+	err := call.Validate()
+	require.EqualError(t, err, `invalid argument: question "tone": cannot render instructions`)
+	require.ErrorIs(t, err, cause)
 }
 
 func TestDecisionCall_ValidateReportsFirstBadQuestionByName(t *testing.T) {

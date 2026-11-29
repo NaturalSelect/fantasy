@@ -756,7 +756,7 @@ func TestDecisionModel_ErrorURL(t *testing.T) {
 	for _, tc := range []struct{ name, baseURL, want string }{
 		{"header key", server.URL, server.URL + "/v1beta/decisions"},
 		{"URL userinfo", strings.Replace(server.URL, "://", "://user:password@", 1), server.URL + "/v1beta/decisions"},
-		{"query key", server.URL + "/proxy?key=query-secret", server.URL + "/proxy"},
+		{"proxy path", server.URL + "/proxy", server.URL + "/proxy/v1beta/decisions"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -768,6 +768,30 @@ func TestDecisionModel_ErrorURL(t *testing.T) {
 			require.Equal(t, tc.want, pe.URL)
 		})
 	}
+}
+
+func TestDecisionModel_InvalidBaseURL(t *testing.T) {
+	t.Parallel()
+	for _, suffix := range []string{"?key=query-secret", "#fragment-secret", "?", "#"} {
+		t.Run(suffix, func(t *testing.T) {
+			t.Parallel()
+			server, recorder := newDecisionTestServer(t, http.StatusOK, nil)
+			model, err := newGeminiDecisionProvider(t, server, WithBaseURL(server.URL+"/proxy"+suffix)).DecisionModel(t.Context(), "")
+			requireFantasyError(t, err, "invalid argument", "base URL must not contain a query or fragment")
+			require.NotContains(t, err.Error(), "secret")
+			require.Nil(t, model)
+			require.Empty(t, recorder.requests())
+		})
+	}
+}
+
+func TestDecisionModel_EnvironmentBaseURL(t *testing.T) {
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", "https://example.invalid/proxy?key=query-secret")
+	p, err := New(WithGeminiAPIKey("test-key"))
+	require.NoError(t, err)
+	_, err = p.(fantasy.DecisionModelProvider).DecisionModel(t.Context(), "")
+	requireFantasyError(t, err, "invalid argument", "base URL must not contain a query or fragment")
+	require.NotContains(t, err.Error(), "query-secret")
 }
 
 func TestDecisionModel_Response(t *testing.T) {
@@ -997,6 +1021,38 @@ func TestDecisionModel_InvalidAnswerValues(t *testing.T) {
 			var target *fantasy.Error
 			require.ErrorAs(t, err, &target)
 			require.Equal(t, "invalid response", target.Title)
+		})
+	}
+}
+
+func TestDecisionModel_AnswerConsistency(t *testing.T) {
+	t.Parallel()
+	noul := fantasy.NoulQuestion{Instructions: fantasy.String("Is it true?")}
+	choice := fantasy.ChoiceQuestion{Instructions: fantasy.String("Pick one"), Options: []fantasy.ChoiceOption{{Name: "cat"}, {Name: "dog"}}}
+	score := fantasy.ScoreQuestion{Instructions: fantasy.String("Rate it"), Levels: scoreLevels(2)}
+	for _, tc := range []struct {
+		name     string
+		question fantasy.Question
+		answer   any
+		message  string
+	}{
+		{"unlikely winner", choice, choiceAnswerBody("cat", map[string]float64{"cat": 0.1, "dog": 0.9}, 0.9), `chose "cat" without the highest probability`},
+		{"contradictory score", score, scoreAnswerBody(1, map[string]float64{"0": 1, "1": 0}, nil, 1), "score does not match the probability-weighted mean"},
+		{"rounded score", score, scoreAnswerBody(0.5001, map[string]float64{"0": 0.5, "1": 0.5}, nil, 0.5), ""},
+		{"zero noul", noul, noulAnswerBody(0, 1), "invalid noul probability"},
+		{"unit noul", noul, noulAnswerBody(1, 1), "invalid noul probability"},
+		{"rounded lower bound", noul, noulAnswerBody(0.0099, 0.9901), ""},
+		{"rounded upper bound", noul, noulAnswerBody(0.9901, 0.9901), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			model, _ := newGeminiDecisionModel(t, http.StatusOK, decisionResponseBody(map[string]any{"q": tc.answer}, nil))
+			_, err := model.Decide(t.Context(), questionCall(map[string]fantasy.Question{"q": tc.question}))
+			if tc.message != "" {
+				requireFantasyError(t, err, "invalid response", tc.message)
+			} else {
+				require.NoError(t, err)
+			}
 		})
 	}
 }

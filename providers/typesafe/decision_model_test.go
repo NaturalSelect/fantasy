@@ -329,8 +329,9 @@ func TestDecide_ImageReferenceCollisions(t *testing.T) {
 func TestDecide_Multipart(t *testing.T) {
 	model, server := newTestModel(t, answerAll)
 	call := noulCall()
-	jpeg := fantasy.FilePart{MediaType: "image/jpg", Data: []byte{0xff, 0, 1}}
-	call.Input = append(call.Input, pngPart("first"), jpeg, jpeg)
+	png := pngPart("first")
+	jpeg := fantasy.FilePart{MediaType: "image/jpg", Data: []byte(jpegHeader)}
+	call.Input = append(call.Input, png, jpeg, jpeg)
 	_, err := model.Decide(t.Context(), call)
 	require.NoError(t, err)
 	r := server.last(t)
@@ -339,8 +340,8 @@ func TestDecide_Multipart(t *testing.T) {
 	require.Equal(t, "request", r.parts[0].name)
 	require.Equal(t, "application/json", r.parts[0].contentType)
 	require.True(t, json.Valid(r.parts[0].data))
-	require.Equal(t, []recordedPart{{"image-0", "image/png", []byte("first")}, {"image-1", "image/jpeg", jpeg.Data}}, r.parts[1:])
-	require.JSONEq(t, fmt.Sprintf(`{%q:{"type":"image","part":"image-0"},%q:{"type":"image","part":"image-1"}}`, imageRef("first"), imageRef(string(jpeg.Data))), string(r.fields(t)["assets"]))
+	require.Equal(t, []recordedPart{{"image-0", "image/png", png.Data}, {"image-1", "image/jpeg", jpeg.Data}}, r.parts[1:])
+	require.JSONEq(t, fmt.Sprintf(`{%q:{"type":"image","part":"image-0"},%q:{"type":"image","part":"image-1"}}`, imageRef(png), imageRef(jpeg)), string(r.fields(t)["assets"]))
 }
 
 func TestDecide_StructuredState(t *testing.T) {
@@ -372,13 +373,13 @@ func TestDecide_NamedAssets(t *testing.T) {
 	require.Len(t, r.parts, 4)
 	require.JSONEq(t, `{"<logo>":{"type":"image","part":"image-0"},"camera":{"type":"image","part":"image-1"},"poster":{"type":"image","part":"image-2"}}`, string(r.fields(t)["assets"]))
 	for i, want := range []string{"same", "same", "poster"} {
-		require.Equal(t, recordedPart{fmt.Sprintf("image-%d", i), "image/png", []byte(want)}, r.parts[i+1])
+		require.Equal(t, recordedPart{fmt.Sprintf("image-%d", i), "image/png", pngPart(want).Data}, r.parts[i+1])
 	}
 }
 
 func TestDecide_NamedAssetCollisions(t *testing.T) {
 	model, server := newTestModel(t, answerAll)
-	for _, key := range []string{"image_", "long-" + imageRef("auto")} {
+	for _, key := range []string{"image_", "long-" + imageRef(pngPart("auto"))} {
 		call := noulCall()
 		call.Input = []fantasy.MessagePart{pngPart("auto"), fantasy.TextPart{Text: "see " + key}}
 		call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{Assets: map[string]fantasy.FilePart{key: pngPart("manual")}})
@@ -405,17 +406,19 @@ func TestDecide_Input(t *testing.T) {
 
 		model, server := newTestModel(t, answerAll)
 		call := noulCall()
+		png := pngPart("first image")
+		jpeg := fantasy.FilePart{Data: []byte(jpegHeader + "second image"), MediaType: "image/jpeg"}
 		call.Input = []fantasy.MessagePart{
 			fantasy.TextPart{Text: "before"},
-			pngPart("first image"),
+			png,
 			fantasy.TextPart{Text: "between"},
-			fantasy.FilePart{Data: []byte("second image"), MediaType: "image/jpeg"},
+			jpeg,
 			fantasy.TextPart{Text: "after"},
 		}
 		_, err := model.Decide(t.Context(), call)
 		require.NoError(t, err)
 
-		first, second := imageRef("first image"), imageRef("second image")
+		first, second := imageRef(png), imageRef(jpeg)
 		fields := server.last(t).fields(t)
 		require.JSONEq(t, `"before\n\n`+first+`\n\nbetween\n\n`+second+`\n\nafter"`, string(fields["state"]))
 		require.JSONEq(t, `{
@@ -442,7 +445,7 @@ func TestDecide_Input(t *testing.T) {
 		require.NoError(t, err)
 
 		require.Equal(t, string(valueServer.last(t).body), string(pointerServer.last(t).body))
-		require.Contains(t, string(pointerServer.last(t).body), `"state":"see\n\n`+imageRef("image")+`"`)
+		require.Contains(t, string(pointerServer.last(t).body), `"state":"see\n\n`+imageRef(image)+`"`)
 	})
 
 	t.Run("the same image twice yields one asset", func(t *testing.T) {
@@ -454,7 +457,7 @@ func TestDecide_Input(t *testing.T) {
 		_, err := model.Decide(t.Context(), call)
 		require.NoError(t, err)
 
-		ref := imageRef("same")
+		ref := imageRef(pngPart("same"))
 		fields := server.last(t).fields(t)
 		require.JSONEq(t, `"`+ref+`\n\n`+ref+`"`, string(fields["state"]))
 		require.JSONEq(
@@ -469,7 +472,7 @@ func TestDecide_Input(t *testing.T) {
 
 		model, server := newTestModel(t, answerAll)
 		call := noulCall()
-		call.Input = []fantasy.MessagePart{fantasy.FilePart{Data: []byte("photo"), MediaType: "image/jpg"}}
+		call.Input = []fantasy.MessagePart{fantasy.FilePart{Data: []byte(jpegHeader), MediaType: "image/jpg"}}
 		_, err := model.Decide(t.Context(), call)
 		require.NoError(t, err)
 		require.Len(t, server.last(t).parts, 2)

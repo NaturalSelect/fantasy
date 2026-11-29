@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -31,9 +32,10 @@ import (
 const DefaultDecisionModel = "gemini-decision-1"
 
 const (
-	maxDecisionQuestions = 1000
-	minDecisionEntries   = 2
-	maxDecisionEntries   = 255
+	maxDecisionQuestions      = 1000
+	minDecisionEntries        = 2
+	maxDecisionEntries        = 255
+	decisionRoundingTolerance = 0.001
 )
 
 var decisionQuestionName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -57,7 +59,11 @@ func (a *provider) DecisionModel(ctx context.Context, modelID string) (fantasy.D
 	if err != nil {
 		return nil, err
 	}
-	hc := client.ClientConfig().HTTPClient
+	cfg := client.ClientConfig()
+	if strings.ContainsAny(cfg.HTTPOptions.BaseURL, "?#") {
+		return nil, invalidDecisionArgument("Decisions base URL must not contain a query or fragment")
+	}
+	hc := cfg.HTTPClient
 	hc.Transport = decisionResponseTransport{hc.Transport}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &decisionModel{
@@ -103,18 +109,27 @@ func (m *decisionModel) Decide(ctx context.Context, call fantasy.DecisionCall) (
 		},
 	}, operations.WithRetries(retry.Config{Strategy: "none"}))
 	apiErr, isAPIError := errors.AsType[*apierrors.APIError](err)
+	decodeError := err != nil && !isAPIError && strings.HasPrefix(err.Error(), "error unmarshaling json response body:")
 	if failedResponse != nil {
 		if !isAPIError {
-			defer failedResponse.Body.Close()
-			body, _ := io.ReadAll(failedResponse.Body)
+			var body []byte
+			// NOTE: The SDK retains a readable body only after a complete read, even when JSON decoding fails.
+			if err == nil || decodeError {
+				defer failedResponse.Body.Close()
+				body, _ = io.ReadAll(failedResponse.Body)
+			}
 			apiErr = apierrors.NewAPIError("API error occurred", failedResponse.StatusCode, string(body), failedResponse)
 		}
-		return nil, decisionHTTPError(apiErr)
+		return nil, decisionHTTPError(cmp.Or(err, error(apiErr)), apiErr)
 	}
 	if err != nil {
 		// NOTE: A 2xx with an unexpected content type produces an APIError; malformed JSON produces an untyped error.
-		if isAPIError || strings.HasPrefix(err.Error(), "error unmarshaling json response body:") {
+		if isAPIError || decodeError {
 			return nil, &fantasy.Error{Title: "invalid response", Message: "could not decode the decision response", Cause: err}
+		}
+		// NOTE: A proxy transport can include its own URL in a nested error.
+		if u, ok := errors.AsType[*url.Error](err); ok && strings.Contains(u.Error(), "?") {
+			return nil, &fantasy.ProviderError{Title: "transport error", Message: "could not send the decision request", Cause: err}
 		}
 		return nil, toProviderErr(err)
 	}
@@ -137,9 +152,9 @@ func (t decisionResponseTransport) RoundTrip(req *http.Request) (*http.Response,
 	return resp, err
 }
 
-func decisionHTTPError(err *apierrors.APIError) *fantasy.ProviderError {
-	pe := toInteractionsProviderErr(err, err)
-	if resp := err.RawResponse; resp != nil && resp.Request != nil && resp.Request.URL != nil {
+func decisionHTTPError(cause error, apiErr *apierrors.APIError) *fantasy.ProviderError {
+	pe := toInteractionsProviderErr(cause, apiErr)
+	if resp := apiErr.RawResponse; resp != nil && resp.Request != nil && resp.Request.URL != nil {
 		u := resp.Request.URL
 		pe.URL = (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, RawPath: u.RawPath}).String()
 	}
@@ -404,7 +419,7 @@ func toAnswer(name string, question fantasy.Question, raw decisionAnswer) (fanta
 	}
 	switch q := question.(type) {
 	case fantasy.NoulQuestion:
-		if !validDecisionProbability(raw.Noul) {
+		if raw.Noul == nil || !(*raw.Noul >= 0.01-decisionRoundingTolerance && *raw.Noul <= 0.99+decisionRoundingTolerance) {
 			return nil, invalidDecisionResponse("the answer to question %q has an invalid noul probability", name)
 		}
 		return fantasy.NoulAnswer{Probability: *raw.Noul, Confidence: raw.Confidence}, nil
@@ -426,9 +441,8 @@ func toAnswer(name string, question fantasy.Question, raw decisionAnswer) (fanta
 		if !ok {
 			return nil, invalidDecisionResponse("the answer to question %q chose unknown option %q", name, raw.Choice)
 		}
-		// NOTE: Opposite endpoints contradict the winner without having to infer the precision of rounded probabilities.
-		if winner == 0 && highest == 1 {
-			return nil, invalidDecisionResponse("the answer to question %q chose an impossible option over a certain one", name)
+		if winner+decisionRoundingTolerance < highest {
+			return nil, invalidDecisionResponse("the answer to question %q chose %q without the highest probability", name, raw.Choice)
 		}
 		return fantasy.ChoiceAnswer{Choice: raw.Choice, Probabilities: probabilities, Confidence: raw.Confidence}, nil
 	case fantasy.ScoreQuestion:
@@ -451,6 +465,7 @@ func toScoreAnswer(name string, question fantasy.ScoreQuestion, raw decisionAnsw
 	if len(raw.Probabilities) != len(question.Levels) {
 		return nil, invalidDecisionResponse("the answer to question %q must give a probability for each level", name)
 	}
+	var mean float64
 	probabilities := make(map[int]float64, len(raw.Probabilities))
 	for key, probability := range raw.Probabilities {
 		level, err := parseLevel(key)
@@ -458,6 +473,10 @@ func toScoreAnswer(name string, question fantasy.ScoreQuestion, raw decisionAnsw
 			return nil, err
 		}
 		probabilities[level] = *probability
+		mean += float64(level) * *probability
+	}
+	if math.Abs(*raw.Score-mean) > decisionRoundingTolerance {
+		return nil, invalidDecisionResponse("the answer to question %q is inconsistent: score does not match the probability-weighted mean", name)
 	}
 	for key := range raw.Legend {
 		if _, err := parseLevel(key); err != nil {

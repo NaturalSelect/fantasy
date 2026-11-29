@@ -67,7 +67,9 @@ func New(opts ...Option) (fantasy.Provider, error) {
 	}
 	providerOptions.endpoint = base.JoinPath(decisionPath).String()
 	providerOptions.name = cmp.Or(providerOptions.name, Name)
-	providerOptions.client = cmp.Or[HTTPClient](providerOptions.client, http.DefaultClient)
+	providerOptions.client = cmp.Or[HTTPClient](providerOptions.client, &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	})
 
 	return &provider{options: providerOptions}, nil
 }

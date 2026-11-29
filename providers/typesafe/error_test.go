@@ -155,7 +155,7 @@ func modelWithClient(t *testing.T, do doFunc) fantasy.DecisionModel {
 
 func TestDecide_ResponseBodyLimits(t *testing.T) {
 	t.Parallel()
-	const body = `{"answers":{"q":{"type":"noul","noul":0}}}`
+	const body = `{"usage":{"input_tokens":0,"output_tokens":0},"answers":{"q":{"type":"noul","noul":0}}}`
 	for _, tt := range []struct {
 		name               string
 		status, size, read int

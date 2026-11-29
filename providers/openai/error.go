@@ -1,13 +1,11 @@
 package openai
 
 import (
-	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httputil"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,17 +30,18 @@ func toProviderErr(err error) error {
 	if apiErr, ok := errors.AsType[*openai.Error](err); ok {
 		message := toProviderErrMessage(apiErr)
 		providerErr := &fantasy.ProviderError{
-			Title:           cmp.Or(fantasy.ErrorTitleForStatusCode(apiErr.StatusCode), "provider request failed"),
-			Message:         message,
-			Cause:           apiErr,
-			URL:             apiErr.Request.URL.String(),
-			StatusCode:      apiErr.StatusCode,
-			RequestBody:     redactedRequestDump(apiErr.Request),
-			ResponseHeaders: toHeaderMap(apiErr.Response.Header),
-			ResponseBody:    apiErr.DumpResponse(true),
-			ErrorType:       cmp.Or(apiErr.Type, apiErr.Code),
+			Title:      cmp.Or(fantasy.ErrorTitleForStatusCode(apiErr.StatusCode), "provider request failed"),
+			Message:    message,
+			Cause:      apiErr,
+			StatusCode: apiErr.StatusCode,
+			ErrorType:  cmp.Or(apiErr.Type, apiErr.Code),
 		}
 
+		providerErr.URL, providerErr.RequestBody = redactedRequestDump(apiErr.Request)
+		if apiErr.Response != nil {
+			providerErr.ResponseHeaders = toHeaderMap(apiErr.Response.Header)
+			providerErr.ResponseBody = apiErr.DumpResponse(true)
+		}
 		parseContextTooLargeError(message, providerErr)
 
 		return providerErr
@@ -56,34 +55,6 @@ func toProviderErr(err error) error {
 
 	// Wrap transient transport failures so `.IsRetryable()` works.
 	return fantasy.WrapTransportError(err)
-}
-
-func redactedRequestDump(req *http.Request) []byte {
-	const limit = 64 << 10
-	const marker = "\n[truncated]"
-	r := req.Clone(req.Context())
-	for key := range r.Header {
-		switch strings.ToLower(key) {
-		case "authorization", "proxy-authorization", "api-key", "x-api-key", "cookie":
-			r.Header[key] = []string{"[REDACTED]"}
-		}
-	}
-	headers, _ := httputil.DumpRequest(r, false)
-	var src io.Reader = bytes.NewReader(headers)
-	// NOTE: edit uploads contain private files, even if a caller overrides Content-Type.
-	mediaType, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
-	isJSON := strings.EqualFold(strings.TrimSpace(mediaType), "application/json")
-	if isJSON && !strings.HasSuffix(r.URL.Path, "/images/edits") && r.GetBody != nil {
-		if body, err := r.GetBody(); err == nil {
-			defer body.Close()
-			src = io.MultiReader(src, body)
-		}
-	}
-	dump, _ := io.ReadAll(io.LimitReader(src, limit+1))
-	if len(dump) > limit {
-		dump = append(dump[:limit-len(marker)], marker...)
-	}
-	return dump
 }
 
 // streamErrorEnvelope mirrors the OpenAI-standard error envelope
@@ -163,7 +134,7 @@ func parseContextTooLargeError(message string, providerErr *fantasy.ProviderErro
 }
 
 func toProviderErrMessage(apiErr *openai.Error) string {
-	if apiErr.Message != "" {
+	if apiErr.Message != "" || apiErr.Response == nil || apiErr.Response.Body == nil {
 		return apiErr.Message
 	}
 

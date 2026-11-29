@@ -178,17 +178,19 @@ func answerAll(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			probabilities := make(map[string]int, len(levels))
-			for i := range levels {
+			legend := make(map[string]json.RawMessage, len(levels))
+			for i, level := range levels {
+				legend[strconv.Itoa(i)] = level
 				probabilities[strconv.Itoa(i)] = 0
 			}
 			probabilities["0"] = 1
-			answers[name] = map[string]any{"type": "score", "score": 0, "confidence": 1, "probabilities": probabilities}
+			answers[name] = map[string]any{"type": "score", "score": 0, "confidence": 1, "probabilities": probabilities, "legend": legend}
 		case "box":
 			answers[name] = map[string]any{"type": "box", "confidence": nil, "box": map[string]any{"top": 0, "bottom": 1, "left": 0, "right": 1}}
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"model": "jev-1.14.0", "answers": answers})
+	_ = json.NewEncoder(w).Encode(map[string]any{"model": "jev-1.14.0", "answers": answers, "usage": map[string]int{"input_tokens": 0, "output_tokens": 0}})
 }
 
 func textCall(questions map[string]fantasy.Question) fantasy.DecisionCall {
@@ -204,11 +206,16 @@ func noulCall() fantasy.DecisionCall {
 	})
 }
 
+const (
+	pngHeader  = "\x89PNG\r\n\x1a\n"
+	jpegHeader = "\xff\xd8\xff"
+)
+
 func pngPart(data string) fantasy.FilePart {
-	return fantasy.FilePart{Data: []byte(data), MediaType: "image/png"}
+	return fantasy.FilePart{Data: []byte(pngHeader + data), MediaType: "image/png"}
 }
 
-func imageRef(data string) string {
-	sum := sha256.Sum256([]byte(data))
+func imageRef(file fantasy.FilePart) string {
+	sum := sha256.Sum256(file.Data)
 	return "image_" + hex.EncodeToString(sum[:])[:16]
 }

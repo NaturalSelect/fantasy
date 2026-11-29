@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -133,6 +134,25 @@ func TestDecide_UnsupportedFiles(t *testing.T) {
 	}
 }
 
+func TestDecide_ImageSignatures(t *testing.T) {
+	for _, tt := range []struct{ name, mediaType, data string }{
+		{"JPEG as PNG", "image/png", jpegHeader},
+		{"PNG as JPEG", "image/jpeg", pngHeader},
+		{"truncated JPEG as JPG", "image/jpg", "\xff\xd8"},
+		{"truncated PNG", "image/png", "\x89PNG"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := fantasy.FilePart{Data: []byte(tt.data), MediaType: tt.mediaType}
+			call := noulCall()
+			call.Input = append(call.Input, file)
+			requireInvalidCall(t, call, "input part 1", "image signature does not match")
+			call = noulCall()
+			call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{Assets: map[string]fantasy.FilePart{"hello": file}})
+			requireInvalidCall(t, call, `asset "hello"`, "image signature does not match")
+		})
+	}
+}
+
 func nested(depth int) json.RawMessage {
 	return json.RawMessage(strings.Repeat("[", depth) + "0" + strings.Repeat("]", depth))
 }
@@ -156,10 +176,46 @@ func TestDecide_UploadLimits(t *testing.T) {
 	call.Input = append(call.Input, image)
 	requireInvalidCall(t, call, "16 MiB", "TypeSafe")
 	image.Data = image.Data[:16<<20]
+	copy(image.Data, jpegHeader)
 	other := fantasy.FilePart{MediaType: "image/png", Data: make([]byte, 16<<20)}
-	other.Data[0] = 1
+	copy(other.Data, pngHeader)
 	call.Input = []fantasy.MessagePart{image, other}
 	requireInvalidCall(t, call, "32 MiB", "TypeSafe")
+}
+
+func TestDecide_RequestBodyLimit(t *testing.T) {
+	for _, format := range []string{"JSON", "multipart"} {
+		t.Run(format, func(t *testing.T) {
+			var sent []int
+			model := modelWithClient(t, func(r *http.Request) (*http.Response, error) {
+				sent = append(sent, int(r.ContentLength))
+				r.Body.Close()
+				const response = `{"model":"m","answers":{"q":{"type":"noul","noul":0}},"usage":{"input_tokens":0,"output_tokens":0}}`
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(response))}, nil
+			})
+			call := noulCall()
+			if format == "multipart" {
+				call.Input = append(call.Input, pngPart("limit"))
+			}
+			_, err := model.Decide(t.Context(), call)
+			require.NoError(t, err)
+			require.Len(t, sent, 1)
+			padding := maxRequestBodyBytes - sent[0]
+			text := "hello" + strings.Repeat("<", padding/6) + strings.Repeat("x", padding%6)
+			call.Input[0] = fantasy.TextPart{Text: text}
+			_, err = model.Decide(t.Context(), call)
+			require.NoError(t, err)
+			require.Equal(t, []int{sent[0], maxRequestBodyBytes}, sent)
+
+			call.Input[0] = fantasy.TextPart{Text: text + "x"}
+			_, err = model.Decide(t.Context(), call)
+			var invalid *fantasy.Error
+			require.ErrorAs(t, err, &invalid)
+			require.Equal(t, "invalid argument", invalid.Title)
+			require.Contains(t, invalid.Message, "exceeds TypeSafe's documented limit of 32 MiB")
+			require.Len(t, sent, 2, "an oversized body must never reach the client")
+		})
+	}
 }
 
 func TestDecide_InvalidStructuredState(t *testing.T) {
@@ -190,12 +246,46 @@ func TestDecide_InvalidAssets(t *testing.T) {
 		{map[string]fantasy.FilePart{"ell": pngPart("x"), "hello": pngPart("y")}, "substring"},
 		{map[string]fantasy.FilePart{strings.Repeat("é", 513): pngPart("x")}, "1024"},
 		{map[string]fantasy.FilePart{"hello": {Data: []byte("sound"), MediaType: "audio/wav"}}, "audio/wav"},
-		{map[string]fantasy.FilePart{"hello": pngPart("")}, "no data"},
+		{map[string]fantasy.FilePart{"hello": {MediaType: "image/png"}}, "no data"},
 	} {
 		call := noulCall()
 		call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{Assets: tc.assets})
 		requireInvalidCall(t, call, tc.want)
 	}
+}
+
+func TestDecide_AssetNeedsSubstitutableValue(t *testing.T) {
+	for _, tt := range []struct {
+		name, key, state string
+		question         fantasy.Question
+	}{
+		{"type value", "noul", `{}`, fantasy.NoulQuestion{}},
+		{"protocol key", "type", `{}`, fantasy.NoulQuestion{}},
+		{"question id", "q", `{}`, fantasy.NoulQuestion{}},
+		{"state key", "asset", `[{"asset":"other"}]`, fantasy.NoulQuestion{}},
+		{"instruction key", "asset", `{}`, fantasy.NoulQuestion{Instructions: fantasy.JSONText(map[string]string{"asset": "other"})}},
+		{"choice name", "asset", `{}`, fantasy.ChoiceQuestion{Options: []fantasy.ChoiceOption{{Name: "asset"}}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			call := textCall(map[string]fantasy.Question{"q": tt.question})
+			call.Input = []fantasy.MessagePart{fantasy.TextPart{Text: tt.state}}
+			call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{StructuredState: new(true), Assets: map[string]fantasy.FilePart{tt.key: pngPart("named")}})
+			requireInvalidCall(t, call, fmt.Sprintf("asset %q is not referenced", tt.key))
+		})
+	}
+}
+
+func TestDecide_OverlappingAssetMatches(t *testing.T) {
+	call := noulCall()
+	call.ProviderOptions = NewDecisionProviderOptions(&DecisionProviderOptions{Assets: map[string]fantasy.FilePart{"ab": pngPart("first"), "bc": pngPart("second")}})
+	call.Input[0] = fantasy.TextPart{Text: "abc"}
+	requireInvalidCall(t, call, `asset "bc" is not referenced`)
+
+	call.Input[0] = fantasy.TextPart{Text: "abc bc"}
+	model, server := newTestModel(t, answerAll)
+	_, err := model.Decide(t.Context(), call)
+	require.NoError(t, err)
+	require.Len(t, server.last(t).parts, 3)
 }
 
 func TestDecide_AssetInFinalState(t *testing.T) {

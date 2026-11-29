@@ -147,16 +147,20 @@ func (m *imageModel) generateWithImagen(ctx context.Context, call fantasy.ImageC
 			return nil, &fantasy.Error{Title: "invalid argument", Message: "Imagen seed must be non-negative"}
 		}
 		config.Seed = new(int32(*call.Seed))
-		// NOTE: Imagen requires watermarking off for a seed. The SDK omits a false AddWatermark.
+		// NOTE: A seed needs both settings off, but genai omits false booleans.
 		config.HTTPOptions = &genai.HTTPOptions{
-			ExtraBody: map[string]any{"parameters": map[string]any{"addWatermark": false}},
+			ExtraBody: map[string]any{"parameters": map[string]any{"addWatermark": false, "enhancePrompt": false}},
 		}
 	}
 	if opts.ImageSize != nil {
 		config.ImageSize = *opts.ImageSize
 	}
 	if opts.PersonGeneration != nil {
-		config.PersonGeneration = genai.PersonGeneration(*opts.PersonGeneration)
+		value := strings.ToLower(*opts.PersonGeneration)
+		if value == "allow_none" {
+			value = "dont_allow"
+		}
+		config.PersonGeneration = genai.PersonGeneration(value)
 	}
 	if opts.OutputMIMEType != nil {
 		config.OutputMIMEType = *opts.OutputMIMEType
@@ -178,7 +182,9 @@ func (m *imageModel) generateWithImagen(ctx context.Context, call fantasy.ImageC
 	}
 
 	ctx, errorResponse := captureErrorResponse(ctx)
-	response, err := m.client.Models.GenerateImages(ctx, m.modelID, call.Prompt, config)
+	response, err := callGenAI(func() (*genai.GenerateImagesResponse, error) {
+		return m.client.Models.GenerateImages(ctx, m.modelID, call.Prompt, config)
+	})
 	if err != nil {
 		return nil, errorResponse.toProviderErr(err)
 	}
@@ -285,7 +291,11 @@ func (m *imageModel) generateWithGemini(ctx context.Context, call fantasy.ImageC
 		imageConfig.ImageSize = *opts.ImageSize
 	}
 	if opts.PersonGeneration != nil {
-		imageConfig.PersonGeneration = *opts.PersonGeneration
+		value := strings.ToUpper(*opts.PersonGeneration)
+		if value == "DONT_ALLOW" {
+			value = "ALLOW_NONE"
+		}
+		imageConfig.PersonGeneration = value
 	}
 	if opts.OutputMIMEType != nil {
 		imageConfig.OutputMIMEType = *opts.OutputMIMEType
@@ -305,7 +315,9 @@ func (m *imageModel) generateWithGemini(ctx context.Context, call fantasy.ImageC
 	}
 
 	ctx, errorResponse := captureErrorResponse(ctx)
-	response, err := m.client.Models.GenerateContent(ctx, m.modelID, contents, config)
+	response, err := callGenAI(func() (*genai.GenerateContentResponse, error) {
+		return m.client.Models.GenerateContent(ctx, m.modelID, contents, config)
+	})
 	if err != nil {
 		return nil, errorResponse.toProviderErr(err)
 	}
@@ -323,6 +335,15 @@ func (m *imageModel) generateWithGemini(ctx context.Context, call fantasy.ImageC
 		}
 		if reason := strings.TrimSpace(string(candidate.FinishReason) + " " + candidate.FinishMessage); reason != "" {
 			reasons = append(reasons, reason)
+			switch candidate.FinishReason {
+			case "", genai.FinishReasonStop, genai.FinishReasonUnspecified:
+			default:
+				warnings = append(warnings, fantasy.CallWarning{
+					Type:            fantasy.CallWarningTypeOther,
+					Message:         "image generation ended with " + reason,
+					RawFinishReason: string(candidate.FinishReason),
+				})
+			}
 		}
 		if candidate.Content == nil {
 			continue

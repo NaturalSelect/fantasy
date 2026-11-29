@@ -16,37 +16,45 @@ env:
   UPSTREAM_REPO: charmbracelet/fantasy
   UPSTREAM_BRANCH: main
 
-permissions:
-  contents: write
-
 concurrency:
-  group: upstream-sync
+  group: upstream-main-publish
   cancel-in-progress: false
 
 jobs:
-  sync:
+  test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      upstream_sha: ${{ steps.pick.outputs.upstream_sha }}
+      pick_date: ${{ steps.pick.outputs.pick_date }}
+      tested_head: ${{ steps.pick.outputs.head }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.event.repository.default_branch }}
-          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Cherry-pick missing upstream commits
         id: pick
-        run: |
+        env:
+          SOURCE_REF: refs/heads/${{ env.UPSTREAM_BRANCH }}
+        run: &sync |
           set -euo pipefail
+          git fetch --no-tags "https://github.com/${UPSTREAM_REPO}.git" "$SOURCE_REF"
+          upstream_sha=$(git rev-parse 'FETCH_HEAD^{commit}')
 
-          upstream_ref="refs/remotes/upstream/${UPSTREAM_BRANCH}"
-          git fetch --no-tags "https://github.com/${UPSTREAM_REPO}.git" \
-            "+refs/heads/${UPSTREAM_BRANCH}:${upstream_ref}"
+          merge=$(git rev-list --merges -1 "HEAD..${upstream_sha}")
+          if [[ -n "$merge" ]]; then
+            echo "::error title=Upstream merge requires review::Review merge ${merge} and integrate its history by hand; cherry-picking can lose merge resolutions."
+            exit 1
+          fi
 
-          candidates=$(git rev-list --reverse --no-merges --right-only --cherry-pick "HEAD...${upstream_ref}")
-
+          candidates=$(git rev-list --reverse --right-only --cherry-pick "HEAD...${upstream_sha}")
           missing=()
           for sha in $candidates; do
-            if [ -n "$(git log -1 --format=%H --fixed-strings --grep="(cherry picked from commit ${sha})" "${upstream_ref}..HEAD")" ]; then
+            if [ -n "$(git log -1 --format=%H --fixed-strings --grep="(cherry picked from commit ${sha})" "${upstream_sha}..HEAD")" ]; then
               continue
             fi
             missing+=("$sha")
@@ -56,10 +64,11 @@ jobs:
             echo "Already contains every commit of ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}."
             exit 0
           fi
-
-          echo "Missing ${#missing[@]} commit(s):"
           git log --no-walk=unsorted --oneline "${missing[@]}"
 
+          # A fixed committer date lets publish reproduce the tested commit ID.
+          GIT_COMMITTER_DATE=${GIT_COMMITTER_DATE:-$(date -u +%FT%TZ)}
+          export GIT_COMMITTER_DATE
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if ! git cherry-pick -x --keep-redundant-commits "${missing[@]}"; then
@@ -67,22 +76,51 @@ jobs:
             echo "::error title=Cherry-pick failed::Could not apply ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} cleanly. Resolve it by hand."
             exit 1
           fi
+          {
+            echo "upstream_sha=$upstream_sha"
+            echo "pick_date=$GIT_COMMITTER_DATE"
+            echo "head=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
 
-          echo "picked=true" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/setup-go@v7
-        if: steps.pick.outputs.picked == 'true'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.pick.outputs.head != ''
         with:
           go-version-file: ./go.mod
+          cache: false
 
-      - name: Build and test before pushing
-        if: steps.pick.outputs.picked == 'true'
+      - name: Build and test
+        if: steps.pick.outputs.head != ''
         run: |
           go build ./...
           go test ./... -count=1 -timeout=30m
 
-      - name: Push
-        if: steps.pick.outputs.picked == 'true'
+  publish:
+    needs: test
+    if: needs.test.outputs.tested_head != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.repository.default_branch }}
+          # Updating workflow files requires a token with workflow access.
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+
+      - name: Replay the verified upstream revision
         env:
+          SOURCE_REF: ${{ needs.test.outputs.upstream_sha }}
+          GIT_COMMITTER_DATE: ${{ needs.test.outputs.pick_date }}
+        run: *sync
+
+      - name: Push only the tested commit
+        env:
+          TESTED_HEAD: ${{ needs.test.outputs.tested_head }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: git push origin "HEAD:refs/heads/${DEFAULT_BRANCH}"
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$TESTED_HEAD" ]]; then
+            echo "::error::Replayed HEAD differs from the tested commit. Retry from the current main."
+            exit 1
+          fi
+          git push origin "HEAD:refs/heads/${DEFAULT_BRANCH}"

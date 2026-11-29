@@ -21,6 +21,10 @@ type customAnswer struct {
 func (customAnswer) GetType() QuestionType { return "test.custom" }
 
 func init() {
+	for typ, v := range map[QuestionType]Question{"test.nil-value": nil, "test.nil-pointer": (*pointerDecisionValue)(nil)} {
+		RegisterQuestionType(typ, func([]byte) (Question, error) { return v, nil })
+		RegisterAnswerType(typ, func([]byte) (Answer, error) { return v, nil })
+	}
 	RegisterQuestionType("test.custom", func(data []byte) (Question, error) {
 		var q customQuestion
 		err := json.Unmarshal(data, &q)
@@ -80,6 +84,42 @@ func TestDecisionResponse_JSON(t *testing.T) {
 	}
 }
 
+func TestDecisionJSON_RequiredAnswerFields(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		kind  QuestionType
+		field string
+		value string
+		want  Answer
+	}{
+		{QuestionTypeNoul, "probability", `0`, NoulAnswer{Probability: 0}},
+		{QuestionTypeChoice, "choice", `"calm"`, ChoiceAnswer{Choice: "calm"}},
+		{QuestionTypeScore, "score", `0`, ScoreAnswer{Score: 0}},
+	} {
+		for _, input := range []struct {
+			payload string
+			want    Answer
+		}{
+			{`{}`, nil},
+			{fmt.Sprintf(`{%q:null}`, tc.field), nil},
+			{fmt.Sprintf(`{%q:%s}`, tc.field, tc.value), tc.want},
+		} {
+			t.Run(string(tc.kind)+"/"+input.payload, func(t *testing.T) {
+				var r DecisionResponse
+				data := fmt.Sprintf(`{"answers":{"result":{"type":%q,"data":%s}}}`, tc.kind, input.payload)
+				err := json.Unmarshal([]byte(data), &r)
+				if input.want == nil {
+					require.ErrorContains(t, err, tc.field+" must not be missing or null")
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, input.want, r.Answers["result"])
+			})
+		}
+	}
+}
+
 func TestDecisionJSON_CustomTypes(t *testing.T) {
 	t.Parallel()
 
@@ -132,16 +172,58 @@ func TestDecisionRegistry_RejectsMisuse(t *testing.T) {
 		{"nil question decoder", func() { RegisterQuestionType("test.nil", nil) }},
 		{"nil answer decoder", func() { RegisterAnswerType("test.nil", nil) }},
 		{"duplicate question", func() { RegisterQuestionType(QuestionTypeNoul, decodeBuiltinQuestion[ChoiceQuestion]) }},
-		{"duplicate answer", func() { RegisterAnswerType(QuestionTypeNoul, decodeBuiltinAnswer[ChoiceAnswer]) }},
+		{"duplicate answer", func() { RegisterAnswerType(QuestionTypeNoul, decodeChoiceAnswer) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) { require.Panics(t, tc.register) })
 	}
 	q, err := decodeQuestion(QuestionTypeNoul, []byte(`{}`))
 	require.NoError(t, err)
 	require.IsType(t, NoulQuestion{}, q)
-	a, err := decodeAnswer(QuestionTypeNoul, []byte(`{}`))
+	a, err := decodeAnswer(QuestionTypeNoul, []byte(`{"probability":0}`))
 	require.NoError(t, err)
 	require.IsType(t, NoulAnswer{}, a)
+}
+
+func TestDecisionJSON_NilDecoderResult(t *testing.T) {
+	t.Parallel()
+
+	for _, typ := range []string{"test.nil-value", "test.nil-pointer"} {
+		for _, tc := range []struct {
+			kind   string
+			target any
+		}{
+			{"question", new(DecisionCall)},
+			{"answer", new(DecisionResponse)},
+		} {
+			t.Run(tc.kind+"/"+typ, func(t *testing.T) {
+				data := fmt.Sprintf(`{%q:{"result":{"type":%q,"data":{}}}}`, tc.kind+"s", typ)
+				err := json.Unmarshal([]byte(data), tc.target)
+				require.ErrorContains(t, err, fmt.Sprintf(`%s "result": decoder for %q returned nil`, tc.kind, typ))
+			})
+		}
+	}
+}
+
+func TestDecisionJSON_MarshalNilValues(t *testing.T) {
+	t.Parallel()
+
+	for _, v := range []Question{nil, (*pointerDecisionValue)(nil)} {
+		for _, tc := range []struct {
+			kind  string
+			value any
+		}{
+			{"question", DecisionCall{Questions: map[string]Question{"result": v}}},
+			{"answer", DecisionResponse{Answers: map[string]Answer{"result": v}}},
+		} {
+			t.Run(fmt.Sprintf("%s/%T", tc.kind, v), func(t *testing.T) {
+				_, err := json.Marshal(tc.value)
+				require.ErrorContains(t, err, tc.kind+` "result" is nil`)
+				var argErr *Error
+				require.ErrorAs(t, err, &argErr)
+				require.Equal(t, "invalid argument", argErr.Title)
+			})
+		}
+	}
 }
 
 func TestDecisionJSON_UnknownTypes(t *testing.T) {

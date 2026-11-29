@@ -265,10 +265,12 @@ func (a *provider) LanguageModel(ctx context.Context, modelID string) (fantasy.L
 		objectMode = fantasy.ObjectModeAuto
 	}
 
+	modelOptions := a.options
+	modelOptions.backend = client.ClientConfig().Backend
 	return &languageModel{
 		modelID:         modelID,
 		provider:        a.options.name,
-		providerOptions: a.options,
+		providerOptions: modelOptions,
 		client:          client,
 		objectMode:      objectMode,
 	}, nil

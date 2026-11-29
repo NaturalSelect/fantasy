@@ -121,6 +121,13 @@ func imageCallWarnings(call fantasy.ImageCall, options *ImageProviderOptions) []
 			Message: "only used when editing images",
 		})
 	}
+	if len(call.Files) > 0 && options.Moderation != nil {
+		warnings = append(warnings, fantasy.CallWarning{
+			Type:    fantasy.CallWarningTypeUnsupportedSetting,
+			Setting: "moderation",
+			Message: "not supported when editing images",
+		})
+	}
 	if len(call.Files) > 0 && options.Style != nil {
 		warnings = append(warnings, fantasy.CallWarning{
 			Type:    fantasy.CallWarningTypeUnsupportedSetting,
@@ -198,9 +205,6 @@ func (m imageModel) editParams(call fantasy.ImageCall, options *ImageProviderOpt
 	}
 	if options.InputFidelity != nil {
 		params.InputFidelity = openai.ImageEditParamsInputFidelity(*options.InputFidelity)
-	}
-	if options.Moderation != nil {
-		params.SetExtraFields(map[string]any{"moderation": *options.Moderation})
 	}
 	if call.N != nil {
 		params.N = param.NewOpt(*call.N)

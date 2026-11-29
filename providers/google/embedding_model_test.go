@@ -1,11 +1,13 @@
 package google
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -311,7 +313,7 @@ func TestEmbeddingModel_Gemini(t *testing.T) {
 			model, recorder := newGeminiEmbeddingModel(t, http.StatusOK,
 				geminiEmbeddingResponse(nil, []float32{1}, []float32{2}), "gemini-embedding-001")
 
-			_, err := model.Embed(t.Context(), fantasy.EmbeddingCall{
+			response, err := model.Embed(t.Context(), fantasy.EmbeddingCall{
 				Inputs:     fantasy.TextEmbeddingInputs("a", "b"),
 				Dimensions: new(int64(768)),
 				ProviderOptions: NewEmbeddingProviderOptions(&EmbeddingProviderOptions{
@@ -320,6 +322,9 @@ func TestEmbeddingModel_Gemini(t *testing.T) {
 				}),
 			})
 			require.NoError(t, err)
+
+			require.Equal(t, [][]float32{{1}, {2}}, response.Embeddings)
+			require.Equal(t, []fantasy.CallWarning{{Type: fantasy.CallWarningTypeOther, Message: "requested 768 dimensions, received 1"}}, response.Warnings)
 
 			requests := geminiRequests(t, recorder.only(t))
 			require.Len(t, requests, 2)
@@ -567,6 +572,35 @@ func TestEmbeddingModel_InvalidArguments(t *testing.T) {
 	})
 }
 
+func TestEmbeddingModel_UnequalWidths(t *testing.T) {
+	t.Parallel()
+	model, _ := newGeminiEmbeddingModel(t, http.StatusOK, geminiEmbeddingResponse(nil, []float32{1, 2}, []float32{3}), "gemini-embedding-2")
+	response, err := model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs("a", "b")})
+	requireInvalidEmbeddingResponse(t, err)
+	require.ErrorContains(t, err, "embedding 1 has width 1, expected 2")
+	require.Nil(t, response)
+}
+
+func TestEmbeddingModel_WrongUsageMetadataType(t *testing.T) {
+	t.Parallel()
+	model, recorder := newVertexEmbeddingModel(t, http.StatusOK, map[string]any{
+		"embedding": map[string]any{"values": []float32{1}}, "usageMetadata": "wrong",
+	}, "gemini-embedding-2")
+	var response *fantasy.EmbeddingResponse
+	var err error
+	require.NotPanics(t, func() {
+		response, err = model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs("a")})
+	})
+	requireInvalidEmbeddingResponse(t, err)
+	require.ErrorContains(t, err, "unexpected type in Google response")
+	var cause *runtime.TypeAssertionError
+	require.ErrorAs(t, err, &cause)
+	require.Nil(t, response)
+	request := recorder.only(t)
+	require.Equal(t, http.MethodPost, request.method)
+	require.True(t, strings.HasSuffix(request.path, "/models/gemini-embedding-2:embedContent"), request.path)
+}
+
 func TestEmbeddingModel_InvalidResponses(t *testing.T) {
 	t.Parallel()
 
@@ -604,6 +638,15 @@ func TestEmbeddingModel_InvalidResponses(t *testing.T) {
 
 func TestEmbeddingModel_Errors(t *testing.T) {
 	t.Parallel()
+
+	t.Run("cancellation", func(t *testing.T) {
+		model, recorder := newGeminiEmbeddingModel(t, http.StatusOK, nil, "gemini-embedding-2")
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := model.Embed(ctx, fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs("a")})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Empty(t, recorder.requests())
+	})
 
 	t.Run("should not retry retryable statuses and report them as retryable", func(t *testing.T) {
 		t.Parallel()

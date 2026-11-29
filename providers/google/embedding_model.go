@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -130,7 +131,9 @@ func (m *embeddingModel) Embed(ctx context.Context, call fantasy.EmbeddingCall) 
 	// NOTE: The SDK sends the request once because the client has no retry
 	// options, so retrying is left to the caller.
 	ctx, errorResponse := captureErrorResponse(withEmbeddingCallUA(ctx, call))
-	response, err := m.client.Models.EmbedContent(ctx, m.modelID, contents, config)
+	response, err := callGenAI(func() (*genai.EmbedContentResponse, error) {
+		return m.client.Models.EmbedContent(ctx, m.modelID, contents, config)
+	})
 	if err != nil {
 		return nil, errorResponse.toProviderErr(err)
 	}
@@ -138,6 +141,12 @@ func (m *embeddingModel) Embed(ctx context.Context, call fantasy.EmbeddingCall) 
 	result, err := m.toEmbeddingResponse(response, len(contents))
 	if err != nil {
 		return nil, err
+	}
+	if dims := call.Dimensions; dims != nil && int64(len(result.Embeddings[0])) != *dims {
+		result.Warnings = append(result.Warnings, fantasy.CallWarning{
+			Type:    fantasy.CallWarningTypeOther,
+			Message: fmt.Sprintf("requested %d dimensions, received %d", *dims, len(result.Embeddings[0])),
+		})
 	}
 	if predict {
 		if options.DocumentOCR != nil {
@@ -165,6 +174,20 @@ func (m *embeddingModel) Embed(ctx context.Context, call fantasy.EmbeddingCall) 
 		}
 	}
 	return result, nil
+}
+
+// NOTE: genai uses unchecked type assertions on response JSON fields.
+func callGenAI[T any](call func() (*T, error)) (response *T, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			cause, ok := p.(*runtime.TypeAssertionError)
+			if !ok {
+				panic(p)
+			}
+			err = &fantasy.Error{Title: "invalid response", Message: "unexpected type in Google response: " + cause.Error(), Cause: cause}
+		}
+	}()
+	return call()
 }
 
 // NOTE: genai omits false; recheck these internal body shapes when upgrading genai.
@@ -262,6 +285,9 @@ func (m *embeddingModel) toEmbeddingResponse(response *genai.EmbedContentRespons
 		}
 		if len(embedding.Values) == 0 {
 			return nil, invalidEmbeddingResponse("embedding %d is empty", i)
+		}
+		if i > 0 && len(embedding.Values) != len(embeddings[0]) {
+			return nil, invalidEmbeddingResponse("embedding %d has width %d, expected %d", i, len(embedding.Values), len(embeddings[0]))
 		}
 		embeddings[i] = embedding.Values
 		stats := embedding.Statistics

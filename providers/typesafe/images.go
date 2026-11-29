@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"mime/multipart"
+	"net/http"
 	"net/textproto"
 	"slices"
 	"strconv"
@@ -21,7 +22,7 @@ const (
 	maxReferenceBytes      = 1024
 	maxTotalReferenceBytes = 65536
 	maxImageBytes          = 16 << 20
-	maxMultipartBytes      = 32 << 20
+	maxRequestBodyBytes    = 32 << 20
 )
 
 func checkImage(file fantasy.FilePart, source string) (fantasy.FilePart, error) {
@@ -38,6 +39,9 @@ func checkImage(file fantasy.FilePart, source string) (fantasy.FilePart, error) 
 	if len(file.Data) > maxImageBytes {
 		return file, invalidArgumentf("%s exceeds TypeSafe's documented limit of 16 MiB per image", source)
 	}
+	if http.DetectContentType(file.Data) != file.MediaType {
+		return file, invalidArgumentf("%s: image signature does not match %s", source, file.MediaType)
+	}
 	return file, nil
 }
 
@@ -48,6 +52,29 @@ func overlaps(ref string, stringsToAvoid []string) bool {
 		}
 	}
 	return false
+}
+
+func usedReferences(texts, refs []string) map[string]bool {
+	var byFirstByte [256][]string
+	for _, ref := range refs {
+		byFirstByte[ref[0]] = append(byFirstByte[ref[0]], ref)
+	}
+	used := make(map[string]bool, len(refs))
+	for _, text := range texts {
+		// NOTE: TypeSafe consumes matches left to right; two references cannot share a byte.
+		for len(text) > 0 && len(used) < len(refs) {
+			advance := 1
+			for _, ref := range byFirstByte[text[0]] {
+				if strings.HasPrefix(text, ref) {
+					used[ref] = true
+					advance = len(ref)
+					break
+				}
+			}
+			text = text[advance:]
+		}
+	}
+	return used
 }
 
 func assetReference(sum [sha256.Size]byte, reserved []string) (string, error) {
@@ -69,25 +96,46 @@ func assetReference(sum [sha256.Size]byte, reserved []string) (string, error) {
 }
 
 func (r *wireRequest) addImages(input []fantasy.MessagePart, segments []string, indices []int, named map[string]fantasy.FilePart) error {
-	questions, err := json.Marshal(r.Questions)
-	if err != nil {
-		return invalidArgumentf("encode questions: %v", err)
+	var reserved, values []string
+	if len(indices) > 0 {
+		questions, err := json.Marshal(r.Questions)
+		if err != nil {
+			return &fantasy.Error{Title: "invalid argument", Message: "encode questions: " + err.Error(), Cause: err}
+		}
+		if err := scanValue(questions, 0, func(s string, _ bool) { reserved = append(reserved, s) }); err != nil {
+			return &fantasy.Error{Title: "invalid argument", Message: "read question references: " + err.Error(), Cause: err}
+		}
 	}
-	var rendered []string
-	collect := func(s string) { rendered = append(rendered, s) }
-	if err := scanValue(questions, 0, collect); err != nil {
-		return invalidArgumentf("read question references: %v", err)
+	collectValue := func(s string, isKey bool) {
+		if !isKey {
+			values = append(values, s)
+		}
 	}
-	questionText := len(rendered)
-	if err := scanValue(r.State, 0, collect); err != nil {
-		return invalidArgumentf("read state references: %v", err)
+	if len(named) > 0 {
+		for _, q := range r.Questions {
+			fields, err := json.Marshal([2]any{q.Instructions, q.Criteria})
+			if err == nil {
+				err = scanValue(fields, 0, collectValue)
+			}
+			if err != nil {
+				return &fantasy.Error{Title: "invalid argument", Message: "read question references: " + err.Error(), Cause: err}
+			}
+		}
 	}
-	referenced := func(ref string) bool {
-		return slices.ContainsFunc(rendered, func(s string) bool { return strings.Contains(s, ref) })
+	questionText := len(values)
+	references := func(refs []string) (map[string]bool, error) {
+		if len(refs) == 0 {
+			return nil, nil
+		}
+		values = values[:questionText]
+		if err := scanValue(r.State, 0, collectValue); err != nil {
+			return nil, &fantasy.Error{Title: "invalid argument", Message: "read state references: " + err.Error(), Cause: err}
+		}
+		return usedReferences(values, refs), nil
 	}
 	keys := slices.Sorted(maps.Keys(named))
 	total := 0
-	for _, key := range keys {
+	for i, key := range keys {
 		switch {
 		case strings.TrimSpace(key) == "":
 			return invalidArgumentf("asset reference must not be empty or whitespace")
@@ -95,29 +143,32 @@ func (r *wireRequest) addImages(input []fantasy.MessagePart, segments []string, 
 			return invalidArgumentf("asset reference must be valid UTF-8")
 		case len(key) > maxReferenceBytes:
 			return invalidArgumentf("asset reference exceeds %d bytes", maxReferenceBytes)
+		case overlaps(key, keys[:i]):
+			return invalidArgumentf("asset references must not be substrings of one another: %q", key)
 		}
 		total += len(key)
 		if total > maxTotalReferenceBytes {
 			return invalidArgumentf("asset references together exceed %d bytes", maxTotalReferenceBytes)
 		}
 	}
+	used, err := references(keys)
+	if err != nil {
+		return err
+	}
 	r.Assets = make(map[string]wireAsset)
 	refsByImage := make(map[[sha256.Size]byte]string)
-	for i, key := range keys {
-		if overlaps(key, keys[:i]) {
-			return invalidArgumentf("asset references must not be substrings of one another: %q", key)
-		}
+	for _, key := range keys {
 		file, err := checkImage(named[key], fmt.Sprintf("asset %q", key))
 		if err != nil {
 			return err
 		}
 		// NOTE: TypeSafe requires each named asset to own its own multipart part, even for identical bytes.
 		r.addUpload(key, file)
-		if len(indices) > 0 && referenced(key) {
+		if len(indices) > 0 && used[key] {
 			refsByImage[sha256.Sum256(file.Data)] = key
 		}
 	}
-	reserved := append(rendered, r.Model)
+	reserved = append(reserved, r.Model)
 	reserved = append(reserved, keys...)
 	reserved = append(reserved, segments...)
 	for _, i := range indices {
@@ -149,14 +200,14 @@ func (r *wireRequest) addImages(input []fantasy.MessagePart, segments []string, 
 	if len(indices) > 0 {
 		r.State, _ = json.Marshal(strings.Join(segments, "\n\n"))
 		if len(keys) > 0 {
-			rendered = rendered[:questionText]
-			if err := scanValue(r.State, 0, collect); err != nil {
-				return invalidArgumentf("read state references: %v", err)
+			used, err = references(slices.Collect(maps.Keys(r.Assets)))
+			if err != nil {
+				return err
 			}
 		}
 	}
 	for _, key := range keys {
-		if !referenced(key) {
+		if !used[key] {
 			return invalidArgumentf("asset %q is not referenced in state or questions", key)
 		}
 	}
@@ -175,6 +226,9 @@ func (r *wireRequest) encode() ([]byte, string, error) {
 	if err != nil {
 		return nil, "", &fantasy.Error{Title: "invalid argument", Message: "encode request: " + err.Error(), Cause: err}
 	}
+	if len(data) > maxRequestBodyBytes {
+		return nil, "", invalidArgumentf("request body exceeds TypeSafe's documented limit of 32 MiB")
+	}
 	if len(r.uploads) == 0 {
 		return data, "application/json", nil
 	}
@@ -188,7 +242,7 @@ func (r *wireRequest) encode() ([]byte, string, error) {
 		if err != nil {
 			return err
 		}
-		if len(data) > maxMultipartBytes-body.Len() {
+		if len(data) > maxRequestBodyBytes-body.Len() {
 			return invalidArgumentf("multipart body exceeds TypeSafe's documented limit of 32 MiB")
 		}
 		_, err = part.Write(data)
@@ -206,7 +260,7 @@ func (r *wireRequest) encode() ([]byte, string, error) {
 	if err := w.Close(); err != nil {
 		return nil, "", err
 	}
-	if body.Len() > maxMultipartBytes {
+	if body.Len() > maxRequestBodyBytes {
 		return nil, "", invalidArgumentf("multipart body exceeds TypeSafe's documented limit of 32 MiB")
 	}
 	return body.Bytes(), w.FormDataContentType(), nil

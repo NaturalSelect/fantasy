@@ -187,9 +187,7 @@ func TestRequestCompression(t *testing.T) {
 
 	t.Run("a server that cannot read gzip gets an uncompressed retry", func(t *testing.T) {
 		t.Parallel()
-		// First arrival answers 400, the way a Hyper without the
-		// decompression middleware refuses a gzip body.
-		cs := newCaptureServer(t, http.StatusBadRequest, http.StatusOK)
+		cs := newCaptureServer(t, http.StatusUnsupportedMediaType, http.StatusOK)
 
 		generate(t, providerFor(t, cs, WithRequestCompression()), longPrompt())
 
@@ -199,17 +197,6 @@ func TestRequestCompression(t *testing.T) {
 		require.Empty(t, received[1].contentEncoding)
 		require.Contains(t, received[1].body, `"model":"test-model"`,
 			"the retry must carry the same request, not an empty one")
-	})
-
-	t.Run("a server that answers 415 also gets the retry", func(t *testing.T) {
-		t.Parallel()
-		cs := newCaptureServer(t, http.StatusUnsupportedMediaType, http.StatusOK)
-
-		generate(t, providerFor(t, cs, WithRequestCompression()), longPrompt())
-
-		received := cs.received()
-		require.Len(t, received, 2)
-		require.Empty(t, received[1].contentEncoding)
 	})
 
 	t.Run("brotli is used when preferred", func(t *testing.T) {
@@ -227,9 +214,7 @@ func TestRequestCompression(t *testing.T) {
 
 	t.Run("a server that cannot read brotli gets the next encoding", func(t *testing.T) {
 		t.Parallel()
-		// First arrival answers 400, the way a Hyper with gzip-only support
-		// refuses a brotli body.
-		cs := newCaptureServer(t, http.StatusBadRequest, http.StatusOK)
+		cs := newCaptureServer(t, http.StatusUnsupportedMediaType, http.StatusOK)
 
 		generate(t, providerFor(t, cs, WithRequestCompression(EncodingBrotli, EncodingGzip)), longPrompt())
 
@@ -243,7 +228,7 @@ func TestRequestCompression(t *testing.T) {
 
 	t.Run("a server that reads nothing compressed gets a plain body", func(t *testing.T) {
 		t.Parallel()
-		cs := newCaptureServer(t, http.StatusBadRequest, http.StatusBadRequest, http.StatusOK)
+		cs := newCaptureServer(t, http.StatusUnsupportedMediaType, http.StatusUnsupportedMediaType, http.StatusOK)
 
 		generate(t, providerFor(t, cs, WithRequestCompression(EncodingBrotli, EncodingGzip)), longPrompt())
 
@@ -258,7 +243,7 @@ func TestRequestCompression(t *testing.T) {
 		t.Parallel()
 		// The first generate pays the refused br request; the second must go
 		// straight to the encoding that worked.
-		cs := newCaptureServer(t, http.StatusBadRequest, http.StatusOK, http.StatusOK)
+		cs := newCaptureServer(t, http.StatusUnsupportedMediaType, http.StatusOK, http.StatusOK)
 
 		provider := providerFor(t, cs, WithRequestCompression(EncodingBrotli, EncodingGzip))
 		generate(t, provider, longPrompt())
@@ -273,7 +258,7 @@ func TestRequestCompression(t *testing.T) {
 
 	t.Run("a fully refused cascade settles on plain", func(t *testing.T) {
 		t.Parallel()
-		cs := newCaptureServer(t, http.StatusBadRequest, http.StatusBadRequest, http.StatusOK, http.StatusOK)
+		cs := newCaptureServer(t, http.StatusUnsupportedMediaType, http.StatusUnsupportedMediaType, http.StatusOK, http.StatusOK)
 
 		provider := providerFor(t, cs, WithRequestCompression(EncodingBrotli, EncodingGzip))
 		generate(t, provider, longPrompt())
@@ -286,21 +271,21 @@ func TestRequestCompression(t *testing.T) {
 			"a server that only ever accepted plain bodies stops being compressed for")
 	})
 
-	t.Run("a genuine bad request settles nothing", func(t *testing.T) {
+	t.Run("a bad request is not replayed with another encoding", func(t *testing.T) {
 		t.Parallel()
-		// The server answers 400 to the plain body too, so nothing about
-		// encoding support was learned and the next request starts over.
-		cs := newCaptureServer(t, http.StatusBadRequest, http.StatusBadRequest, http.StatusBadRequest)
+		cs := newCaptureServer(t, http.StatusBadRequest)
 
 		provider := providerFor(t, cs, WithRequestCompression(EncodingBrotli, EncodingGzip))
 		lm, err := provider.LanguageModel(t.Context(), "test-model")
 		require.NoError(t, err)
 		_, err = lm.Generate(t.Context(), fantasy.Call{Prompt: longPrompt()})
-		require.Error(t, err)
+		var providerErr *fantasy.ProviderError
+		require.ErrorAs(t, err, &providerErr)
+		require.Equal(t, http.StatusBadRequest, providerErr.StatusCode)
 
 		received := cs.received()
-		require.Len(t, received, 3)
-		require.Empty(t, received[2].contentEncoding)
+		require.Len(t, received, 1)
+		require.Equal(t, "br", received[0].contentEncoding)
 	})
 
 	// A 429 or a 5xx can follow a request that was already served and

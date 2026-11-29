@@ -12,10 +12,10 @@ func init() {
 	RegisterQuestionType(QuestionTypeNoul, decodeBuiltinQuestion[NoulQuestion])
 	RegisterQuestionType(QuestionTypeChoice, decodeBuiltinQuestion[ChoiceQuestion])
 	RegisterQuestionType(QuestionTypeScore, decodeBuiltinQuestion[ScoreQuestion])
-	RegisterAnswerType(QuestionTypeNoul, decodeBuiltinAnswer[NoulAnswer])
-	RegisterAnswerType(QuestionTypeChoice, decodeBuiltinAnswer[ChoiceAnswer])
-	RegisterAnswerType(QuestionTypeScore, decodeBuiltinAnswer[ScoreAnswer])
-	RegisterAnswerType(AnswerTypeRefusal, decodeBuiltinAnswer[RefusalAnswer])
+	RegisterAnswerType(QuestionTypeNoul, decodeNoulAnswer)
+	RegisterAnswerType(QuestionTypeChoice, decodeChoiceAnswer)
+	RegisterAnswerType(QuestionTypeScore, decodeScoreAnswer)
+	RegisterAnswerType(AnswerTypeRefusal, decodeRefusalAnswer)
 }
 
 func decodeBuiltinQuestion[T Question](data []byte) (Question, error) {
@@ -24,8 +24,53 @@ func decodeBuiltinQuestion[T Question](data []byte) (Question, error) {
 	return q, err
 }
 
-func decodeBuiltinAnswer[T Answer](data []byte) (Answer, error) {
-	var a T
+func decodeNoulAnswer(data []byte) (Answer, error) {
+	var wire struct {
+		NoulAnswer
+		Probability *float64 `json:"probability"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return nil, err
+	}
+	if wire.Probability == nil {
+		return nil, invalidArgument("probability must not be missing or null")
+	}
+	wire.NoulAnswer.Probability = *wire.Probability
+	return wire.NoulAnswer, nil
+}
+
+func decodeChoiceAnswer(data []byte) (Answer, error) {
+	var wire struct {
+		ChoiceAnswer
+		Choice *string `json:"choice"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return nil, err
+	}
+	if wire.Choice == nil {
+		return nil, invalidArgument("choice must not be missing or null")
+	}
+	wire.ChoiceAnswer.Choice = *wire.Choice
+	return wire.ChoiceAnswer, nil
+}
+
+func decodeScoreAnswer(data []byte) (Answer, error) {
+	var wire struct {
+		ScoreAnswer
+		Score *float64 `json:"score"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return nil, err
+	}
+	if wire.Score == nil {
+		return nil, invalidArgument("score must not be missing or null")
+	}
+	wire.ScoreAnswer.Score = *wire.Score
+	return wire.ScoreAnswer, nil
+}
+
+func decodeRefusalAnswer(data []byte) (Answer, error) {
+	var a RefusalAnswer
 	err := json.Unmarshal(data, &a)
 	return a, err
 }
@@ -186,7 +231,7 @@ func wrapDecisionValues[T interface{ GetType() QuestionType }](values map[string
 	wrapped := make(map[string]decisionValueJSON[T], len(values))
 	for name, v := range values {
 		if nilOrNilPointer(v) {
-			return nil, fmt.Errorf("%s %q is nil", kind, name)
+			return nil, invalidArgument("%s %q is nil", kind, name)
 		}
 		wrapped[name] = decisionValueJSON[T]{Type: v.GetType(), Data: v}
 	}
@@ -205,6 +250,9 @@ func decodeDecisionValues[T any](raw rawDecisionValues, kind string, decode func
 		item, err := decode(v.Type, v.Data)
 		if err != nil {
 			return nil, fmt.Errorf("%s %q: %w", kind, name, err)
+		}
+		if nilOrNilPointer(item) {
+			return nil, invalidArgument("%s %q: decoder for %q returned nil", kind, name, v.Type)
 		}
 		values[name] = item
 	}

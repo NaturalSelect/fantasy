@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -17,6 +18,7 @@ import (
 )
 
 type imageRequest struct {
+	method    string
 	path      string
 	userAgent string
 	body      map[string]any
@@ -30,7 +32,7 @@ func newImageTestServer(t *testing.T, response map[string]any) (*httptest.Server
 		raw, _ := io.ReadAll(r.Body)
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
-		*request = imageRequest{path: r.URL.Path, userAgent: r.Header.Get("User-Agent"), body: body}
+		*request = imageRequest{method: r.Method, path: r.URL.Path, userAgent: r.Header.Get("User-Agent"), body: body}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(response)
 	}))
@@ -336,6 +338,32 @@ func TestImageModel_NilOptions(t *testing.T) {
 	require.Len(t, response.Images, 1)
 }
 
+func TestImageModel_WrongResultType(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		id, route, field string
+		model            func(*testing.T, map[string]any, string) (fantasy.ImageModel, *imageRequest)
+	}{
+		{"imagen-4.0-generate-001", ":predict", "predictions", newVertexImageModel},
+		{"gemini-2.5-flash-image", ":generateContent", "candidates", newGeminiImageModel},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			model, request := tc.model(t, map[string]any{tc.field: "wrong"}, tc.id)
+			var response *fantasy.ImageResponse
+			var err error
+			require.NotPanics(t, func() {
+				response, err = model.Generate(t.Context(), fantasy.ImageCall{Prompt: "a cat"})
+			})
+			require.Contains(t, requireImageError(t, err, "invalid response").Message, "unexpected type in Google response")
+			var cause *runtime.TypeAssertionError
+			require.ErrorAs(t, err, &cause)
+			require.Nil(t, response)
+			require.Equal(t, http.MethodPost, request.method)
+			require.True(t, strings.HasSuffix(request.path, "/models/"+tc.id+tc.route), request.path)
+		})
+	}
+}
+
 func TestImageModel_InvalidResponses(t *testing.T) {
 	t.Parallel()
 	for name, body := range map[string]map[string]any{
@@ -460,6 +488,34 @@ func TestImageModel_ImagenOptionsAndMetadata(t *testing.T) {
 	require.Equal(t, &ImageFileMetadata{EnhancedPrompt: "Two cats in the sun."}, response.Images[1].ProviderMetadata[Name])
 }
 
+func TestImageModel_PersonGeneration(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ option, gemini, imagen string }{
+		{"allow_adult", "ALLOW_ADULT", "allow_adult"},
+		{"ALLOW_ALL", "ALLOW_ALL", "allow_all"},
+		{"dont_allow", "ALLOW_NONE", "dont_allow"},
+		{"ALLOW_NONE", "ALLOW_NONE", "dont_allow"},
+	} {
+		t.Run(tc.option, func(t *testing.T) {
+			call := fantasy.ImageCall{Prompt: "a cat", ProviderOptions: NewImageProviderOptions(&ImageProviderOptions{PersonGeneration: &tc.option})}
+			gemini, request := newVertexImageModel(t, geminiImageResponse(inlineImagePart("cat")), "gemini-image")
+			_, err := gemini.Generate(t.Context(), call)
+			require.NoError(t, err)
+			require.Equal(t, http.MethodPost, request.method)
+			require.True(t, strings.HasSuffix(request.path, "/models/gemini-image:generateContent"), request.path)
+			imageConfig := request.body["generationConfig"].(map[string]any)["imageConfig"].(map[string]any)
+			require.Equal(t, tc.gemini, imageConfig["personGeneration"])
+
+			imagen, request := newVertexImageModel(t, imagenResponse(imagenPrediction("cat")), "imagen-4.0-generate-001")
+			_, err = imagen.Generate(t.Context(), call)
+			require.NoError(t, err)
+			require.Equal(t, http.MethodPost, request.method)
+			require.True(t, strings.HasSuffix(request.path, "/models/imagen-4.0-generate-001:predict"), request.path)
+			require.Equal(t, tc.imagen, request.body["parameters"].(map[string]any)["personGeneration"])
+		})
+	}
+}
+
 func TestImageModel_Seed(t *testing.T) {
 	t.Parallel()
 	model, request := newVertexImageModel(t, imagenResponse(imagenPrediction("cat")), "imagen-4.0-generate-001")
@@ -471,6 +527,7 @@ func TestImageModel_Seed(t *testing.T) {
 	require.NoError(t, err)
 	parameters := request.body["parameters"].(map[string]any)
 	require.Equal(t, false, parameters["addWatermark"])
+	require.Equal(t, false, parameters["enhancePrompt"])
 	require.EqualValues(t, 42, parameters["seed"])
 	require.EqualValues(t, 1, parameters["sampleCount"])
 	require.Equal(t, "2K", parameters["sampleImageSize"])
@@ -479,6 +536,21 @@ func TestImageModel_Seed(t *testing.T) {
 	_, err = model.Generate(t.Context(), fantasy.ImageCall{Prompt: "a cat", Seed: new(int64(math.MaxInt32))})
 	require.NoError(t, err)
 	require.EqualValues(t, math.MaxInt32, request.body["generationConfig"].(map[string]any)["seed"])
+}
+
+func TestImageModel_GeminiAbnormalFinishWithImage(t *testing.T) {
+	t.Parallel()
+	body := geminiImageResponse(inlineImagePart("cat"))
+	body["candidates"].([]map[string]any)[0]["finishReason"] = "MAX_TOKENS"
+	model, _ := newGeminiImageModel(t, body, "gemini-image")
+	response, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "a cat"})
+	require.NoError(t, err)
+	require.Len(t, response.Images, 1)
+	require.Equal(t, []byte("cat"), response.Images[0].Data)
+	require.Len(t, response.Warnings, 1)
+	require.Equal(t, fantasy.CallWarningTypeOther, response.Warnings[0].Type)
+	require.Contains(t, response.Warnings[0].Message, "MAX_TOKENS")
+	require.Equal(t, "MAX_TOKENS", response.Warnings[0].RawFinishReason)
 }
 
 func TestImageModel_PartialResults(t *testing.T) {
@@ -568,7 +640,7 @@ func TestImageAndEmbeddingModel_EnvironmentBackends(t *testing.T) {
 				}
 				require.NoError(t, err)
 				imageConfig := requests.only(t).body["generationConfig"].(map[string]any)["imageConfig"].(map[string]any)
-				require.Equal(t, "allow_adult", imageConfig["personGeneration"])
+				require.Equal(t, "ALLOW_ADULT", imageConfig["personGeneration"])
 				require.Equal(t, map[string]any{"mimeType": "image/jpeg"}, imageConfig["imageOutputOptions"])
 				require.EqualValues(t, 5, response.Usage.OutputTokens)
 			})
@@ -627,6 +699,7 @@ func TestImageModel_Imagen(t *testing.T) {
 		require.Equal(t, "16:9", parameters["aspectRatio"])
 		require.NotContains(t, parameters, "seed")
 		require.NotContains(t, parameters, "addWatermark")
+		require.NotContains(t, parameters, "enhancePrompt")
 		require.Equal(t, "dogs", parameters["negativePrompt"])
 
 		require.Len(t, response.Images, 1)

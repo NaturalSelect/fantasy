@@ -17,6 +17,7 @@ import (
 )
 
 func TestToProviderErr_RequestDump(t *testing.T) {
+	t.Setenv("OPENAI_CUSTOM_HEADERS", "X-Project-Key: bearer-secret")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
@@ -39,10 +40,14 @@ func TestToProviderErr_RequestDump(t *testing.T) {
 		var providerErr *fantasy.ProviderError
 		require.ErrorAs(t, err, &providerErr)
 		dump := string(providerErr.RequestBody)
+		require.Equal(t, srv.URL+"/embeddings", providerErr.URL)
+		require.Contains(t, dump, "Content-Type: application/json")
+		require.Contains(t, dump, "X-Project-Key: [REDACTED]")
 		require.Contains(t, dump, "/embeddings")
 		require.NotContains(t, dump, "bearer-secret")
 		var sdkErr *openai.Error
 		require.ErrorAs(t, err, &sdkErr)
+		require.Equal(t, "bearer-secret", sdkErr.Request.Header.Get("X-Project-Key"))
 		for key, secret := range headers {
 			require.NotContains(t, dump, secret)
 			require.Equal(t, secret, sdkErr.Request.Header.Get(key))
@@ -71,6 +76,52 @@ func TestToProviderErr_RequestDump(t *testing.T) {
 			require.ErrorAs(t, err, &providerErr)
 			require.Contains(t, string(providerErr.RequestBody), "/images/edits")
 			require.NotContains(t, string(providerErr.RequestBody), "private image bytes")
+		})
+	}
+}
+
+func TestToProviderErr_RequestQuery(t *testing.T) {
+	const endpoint = "https://example.org/v1/embeddings"
+	const query = "?api-key=azure-secret&key=project-secret"
+	req := httptest.NewRequest(http.MethodPost, endpoint+query, nil)
+	sdkErr := &openai.Error{Request: req, Response: &http.Response{Body: http.NoBody}, Message: "invalid input"}
+	var providerErr *fantasy.ProviderError
+	require.ErrorAs(t, toProviderErr(sdkErr), &providerErr)
+	require.Equal(t, endpoint, providerErr.URL)
+	require.Contains(t, string(providerErr.RequestBody), "POST /v1/embeddings HTTP/")
+	require.NotContains(t, string(providerErr.RequestBody), query)
+	require.Equal(t, endpoint+query, req.URL.String())
+	require.Equal(t, endpoint+query, req.RequestURI)
+}
+
+func TestToProviderErr_MissingHTTPDetails(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "https://example.org/embeddings", nil)
+	for _, tc := range []struct {
+		name    string
+		sdkErr  *openai.Error
+		message string
+	}{
+		{"no request", &openai.Error{Response: &http.Response{Body: io.NopCloser(strings.NewReader("raw response"))}}, "raw response"},
+		{"no response", &openai.Error{Request: req, Message: "invalid input"}, "invalid input"},
+		{"neither", &openai.Error{}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			require.NotPanics(t, func() { err = toProviderErr(tc.sdkErr) })
+			var providerErr *fantasy.ProviderError
+			require.ErrorAs(t, err, &providerErr)
+			require.ErrorIs(t, err, tc.sdkErr)
+			require.Equal(t, tc.message, providerErr.Message)
+			if tc.sdkErr.Request == nil {
+				require.Empty(t, providerErr.URL)
+				require.Empty(t, providerErr.RequestBody)
+			} else {
+				require.Equal(t, req.URL.String(), providerErr.URL)
+			}
+			if tc.sdkErr.Response == nil {
+				require.Empty(t, providerErr.ResponseHeaders)
+				require.Empty(t, providerErr.ResponseBody)
+			}
 		})
 	}
 }

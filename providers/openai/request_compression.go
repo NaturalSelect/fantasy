@@ -69,12 +69,11 @@ var requestCodecs = map[RequestEncoding]requestCodec{
 // No encodings is equivalent to gzip alone, which is what it did before the
 // argument existed.
 //
-// It is off by default. Enabling it changes nothing for requests the server
-// would reject before doing work: a 400 or 415 answer to a compressed body
+// It is off by default. A 415 answer to a compressed body
 // falls back to the next encoding, then to an uncompressed request, so a
 // server without support for an encoding (an older deployment, or one reached
 // through a base URL override) behaves exactly as it did before the option
-// existed. The fallback deliberately matches only those statuses: a 429 or a
+// existed. The fallback deliberately matches only that status: a 429 or a
 // 5xx can arrive after a request was served and charged, and replaying it
 // would be a second request, not a fallback. The first encoding the server
 // accepts is remembered, so the cascade is paid once per client, not once
@@ -325,12 +324,9 @@ func requestWithBody(req *http.Request, body []byte, encoding string) *http.Requ
 	return clone
 }
 
-// bodyRejected reports whether res is an answer a server gives to a request
-// whose body it could not parse. Those are the only statuses where replaying
-// is known to be safe: a 400 or 415 is decided before the request does any
-// work, and both arrive before a streaming response begins.
+// NOTE: A 400 can reject the parameters rather than the encoding.
 func bodyRejected(res *http.Response) bool {
-	return res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusUnsupportedMediaType
+	return res.StatusCode == http.StatusUnsupportedMediaType
 }
 
 // drainAndClose empties res so the connection underneath can be reused, which

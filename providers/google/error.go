@@ -6,6 +6,7 @@ import (
 	"errors"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/internal/httpheaders"
@@ -25,8 +26,10 @@ func toProviderErr(err error) error {
 func (r errorResponse) toProviderErr(err error) error {
 	apiErr, ok := errors.AsType[genai.APIError](err)
 	if !ok {
-		// Wrap transient transport failures so `.IsRetryable()` works.
-		return fantasy.WrapTransportError(err)
+		// NOTE: A captured redirect may precede a transport failure on the next request.
+		if r.statusCode == 0 || (r.statusCode < 400 && !strings.HasPrefix(err.Error(), "newAPIError: error reading response body:")) {
+			return fantasy.WrapTransportError(err)
+		}
 	}
 
 	status := cmp.Or(r.statusCode, apiErr.Code)
@@ -40,6 +43,10 @@ func (r errorResponse) toProviderErr(err error) error {
 		ErrorType:       apiErr.Status,
 	}
 
+	if !ok {
+		providerErr.Message = "could not read the provider error response"
+		return providerErr
+	}
 	parseContextTooLargeError(apiErr.Message, providerErr)
 
 	return providerErr
