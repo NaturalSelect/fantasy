@@ -2,6 +2,7 @@ package fantasy
 
 import (
 	"context"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -335,18 +336,31 @@ func TestToolScheduling_CancelStopsLaterCallsFromStarting(t *testing.T) {
 func TestStreamingAgent_OnToolResultFollowsCallOrderWithoutOverlap(t *testing.T) {
 	t.Parallel()
 
-	var log eventLog
+	// The slow tool finishes only after the fast one has, so the fast result
+	// is ready first and must be held back; running them serially times out.
+	fastDone := make(chan struct{})
+	slow := NewParallelAgentTool("slow", "test tool",
+		func(ctx context.Context, _ schedulingInput, _ ToolCall) (ToolResponse, error) {
+			select {
+			case <-fastDone:
+				return NewTextResponse("slow"), nil
+			case <-time.After(5 * time.Second):
+				return NewTextErrorResponse("fast never finished"), nil
+			}
+		})
+	fast := NewParallelAgentTool("fast", "test tool",
+		func(ctx context.Context, _ schedulingInput, _ ToolCall) (ToolResponse, error) {
+			close(fastDone)
+			return NewTextResponse("fast"), nil
+		})
 	model, _ := newToolCallModel([]ToolCallContent{
 		newToolCall("call-slow", "slow"),
 		newToolCall("call-fast", "fast"),
 	})
-	agent := NewAgent(model, WithTools(
-		newLoggedTool("slow", true, 50*time.Millisecond, &log),
-		newLoggedTool("fast", true, 0, &log),
-	))
+	agent := NewAgent(model, WithTools(slow, fast))
 
 	var active, overlaps atomic.Int32
-	var delivered []string
+	var delivered []ToolResultContent
 	_, err := agent.Stream(context.Background(), AgentStreamCall{
 		Prompt: "run both",
 		OnToolResult: func(result ToolResultContent) error {
@@ -354,12 +368,86 @@ func TestStreamingAgent_OnToolResultFollowsCallOrderWithoutOverlap(t *testing.T)
 				overlaps.Add(1)
 			}
 			defer active.Add(-1)
+			delivered = append(delivered, result)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	require.Zero(t, overlaps.Load(), "OnToolResult must never run concurrently")
+	require.Len(t, delivered, 2)
+	require.Equal(t, "call-slow", delivered[0].ToolCallID)
+	require.Equal(t, ToolResultOutputContentText{Text: "slow"}, delivered[0].Result)
+	require.Equal(t, "call-fast", delivered[1].ToolCallID)
+}
+
+func TestStreamingAgent_OnToolResultDeliversProviderResultsWhileStreaming(t *testing.T) {
+	t.Parallel()
+
+	var log eventLog
+	model, _ := newToolCallModel([]ToolCallContent{newToolCall("call-local", "local")})
+	followUp := model.streamFunc
+	model.streamFunc = func(ctx context.Context, call Call) (StreamResponse, error) {
+		if hasToolMessage(call) {
+			return followUp(ctx, call)
+		}
+		return func(yield func(StreamPart) bool) {
+			yield(StreamPart{Type: StreamPartTypeToolCall, ID: "call-local", ToolCallName: "local", ToolCallInput: `{}`})
+			yield(StreamPart{Type: StreamPartTypeToolCall, ID: "call-provider", ToolCallName: "web_search", ToolCallInput: `{}`, ProviderExecuted: true})
+			yield(StreamPart{Type: StreamPartTypeToolResult, ID: "call-provider", ToolCallName: "web_search", ProviderExecuted: true})
+			yield(StreamPart{Type: StreamPartTypeFinish, FinishReason: FinishReasonToolCalls})
+		}, nil
+	}
+	agent := NewAgent(model, WithTools(newLoggedTool("local", false, 0, &log)))
+
+	var delivered []string
+	_, err := agent.Stream(context.Background(), AgentStreamCall{
+		Prompt: "run both",
+		OnToolResult: func(result ToolResultContent) error {
 			delivered = append(delivered, result.ToolCallID)
 			return nil
 		},
 	})
 	require.NoError(t, err)
-	require.Equal(t, []string{"call-slow", "call-fast"}, delivered)
-	require.Zero(t, overlaps.Load(), "OnToolResult must never run concurrently")
-	require.Less(t, log.indexOf(t, "end:fast"), log.indexOf(t, "end:slow"), "the fast tool should still finish first")
+	// NOTE: The provider already ran its call, so its result is not held for local tools that start after the stream ends.
+	require.Equal(t, []string{"call-provider", "call-local"}, delivered)
+}
+
+func TestToolScheduling_ToolThatExitsItsGoroutineBecomesAnErrorResult(t *testing.T) {
+	t.Parallel()
+
+	eachAgentRunner(t, func(t *testing.T, run func(ctx context.Context, agent Agent) (*AgentResult, error)) {
+		var log eventLog
+		exits := NewParallelAgentTool("exits", "test tool",
+			func(ctx context.Context, _ schedulingInput, _ ToolCall) (ToolResponse, error) {
+				runtime.Goexit()
+				return ToolResponse{}, nil
+			})
+		model, _ := newToolCallModel([]ToolCallContent{newToolCall("c1", "exits"), newToolCall("c2", "ok")})
+		agent := NewAgent(model, WithTools(exits, newLoggedTool("ok", true, 0, &log)))
+
+		type outcome struct {
+			result *AgentResult
+			err    error
+		}
+		done := make(chan outcome, 1)
+		go func() {
+			result, err := run(context.Background(), agent)
+			done <- outcome{result, err}
+		}()
+
+		select {
+		case got := <-done:
+			require.NoError(t, got.err)
+			results := toolResultsOf(got.result.Steps[0])
+			require.Len(t, results, 2)
+			require.Equal(t, "c1", results[0].ToolCallID)
+			failure, ok := AsToolResultOutputType[ToolResultOutputContentError](results[0].Result)
+			require.True(t, ok)
+			require.ErrorContains(t, failure.Error, `tool "exits"`)
+			require.Equal(t, "c2", results[1].ToolCallID)
+			require.Equal(t, ToolResultOutputContentText{Text: "ok"}, results[1].Result)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "the agent never returned after a tool exited its goroutine")
+		}
+	})
 }

@@ -18,10 +18,7 @@ type ToolInfo struct {
 	Description string         `json:"description"`
 	Parameters  map[string]any `json:"parameters"`
 	Required    []string       `json:"required"`
-	// Parallel lets this tool run concurrently with adjacent Parallel tool
-	// calls in the same step. A tool without it runs alone, after every
-	// earlier call has finished and before any later call starts.
-	Parallel bool `json:"parallel"`
+	Parallel    bool           `json:"parallel"` // Whether this tool can run concurrently with adjacent parallel tools; other tools run alone
 }
 
 // ToolCall represents a tool invocation, matching the existing pattern.
