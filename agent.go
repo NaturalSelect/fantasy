@@ -261,7 +261,9 @@ type (
 
 	// OnToolResultFunc is called when tool execution completes. Results of
 	// calls the provider ran arrive while the stream is read. Results of local
-	// tools arrive after it ends, in call order and never concurrently.
+	// tools arrive after it ends, in call order and never concurrently. An
+	// error for a provider-run result aborts the step; an error for a local
+	// result is ignored, so cancel the context to stop the run.
 	OnToolResultFunc func(result ToolResultContent) error
 
 	// OnSourceFunc is called for source references.
