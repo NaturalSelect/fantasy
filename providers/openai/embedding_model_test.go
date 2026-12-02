@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"charm.land/fantasy"
+	"charm.land/fantasy/providers/internal/requestcompress"
 	"github.com/charmbracelet/openai-go"
 	"github.com/stretchr/testify/require"
 )
@@ -552,7 +553,7 @@ func TestEmbeddingModel_Embed_CompressionFallback(t *testing.T) {
 	}, WithRequestCompression())
 	model, err := p.EmbeddingModel(t.Context(), "embed")
 	require.NoError(t, err)
-	text := strings.Repeat("hello", requestCompressionMinBytes)
+	text := strings.Repeat("hello", requestcompress.MinBodyBytes)
 	_, err = model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs(text, "world")})
 	var providerErr *fantasy.ProviderError
 	require.ErrorAs(t, err, &providerErr)
@@ -572,7 +573,7 @@ func TestEmbeddingModel_Embed_CompressedBadRequest(t *testing.T) {
 	}, WithRequestCompression())
 	model, err := p.EmbeddingModel(t.Context(), "embed")
 	require.NoError(t, err)
-	text := strings.Repeat("hello", requestCompressionMinBytes)
+	text := strings.Repeat("hello", requestcompress.MinBodyBytes)
 	_, err = model.Embed(t.Context(), fantasy.EmbeddingCall{Inputs: fantasy.TextEmbeddingInputs(text)})
 	var providerErr *fantasy.ProviderError
 	require.ErrorAs(t, err, &providerErr)

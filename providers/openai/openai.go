@@ -8,6 +8,7 @@ import (
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/internal/httpheaders"
+	"charm.land/fantasy/providers/internal/requestcompress"
 	"github.com/charmbracelet/openai-go"
 	"github.com/charmbracelet/openai-go/option"
 )
@@ -34,8 +35,7 @@ type options struct {
 	headers              map[string]string
 	userAgent            string
 	client               option.HTTPClient
-	requestEncodings     []RequestEncoding
-	requestCompressor    *requestCompressor
+	requestCompressor    *requestcompress.Compressor
 	sdkOptions           []option.RequestOption
 	objectMode           fantasy.ObjectMode
 	languageModelOptions []LanguageModelOption
@@ -62,11 +62,6 @@ func New(opts ...Option) (fantasy.Provider, error) {
 	}
 	if providerOptions.project != "" {
 		providerOptions.headers["OpenAi-Project"] = providerOptions.project
-	}
-	if len(providerOptions.requestEncodings) > 0 {
-		// One compressor for the whole provider: every model built from it
-		// shares what the server accepted rather than re-learning it.
-		providerOptions.requestCompressor = newRequestCompressor(providerOptions.requestEncodings)
 	}
 
 	return &provider{options: providerOptions}, nil
@@ -188,7 +183,7 @@ func (o *provider) newClient() openai.Client {
 
 	httpClient := o.options.client
 	if o.options.requestCompressor != nil {
-		httpClient = withRequestCompression(httpClient, o.options.requestCompressor)
+		httpClient = o.options.requestCompressor.WrapDoer(httpClient)
 	}
 	if httpClient != nil {
 		openaiClientOptions = append(openaiClientOptions, option.WithHTTPClient(httpClient))

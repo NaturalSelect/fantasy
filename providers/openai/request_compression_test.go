@@ -7,7 +7,7 @@ package openai
 import (
 	"bytes"
 	"compress/gzip"
-	"crypto/rand"
+	"compress/zlib"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -17,9 +17,41 @@ import (
 	"testing"
 
 	"charm.land/fantasy"
+	"github.com/klauspost/compress/snappy"
+	"github.com/klauspost/compress/zstd"
 	brrr "github.com/molecule-man/go-brrr"
 	"github.com/stretchr/testify/require"
 )
+
+// inflate undoes a Content-Encoding the way a server that supports it would.
+func inflate(encoding string, raw []byte) ([]byte, error) {
+	switch encoding {
+	case "gzip":
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		return io.ReadAll(zr)
+	case "br":
+		return io.ReadAll(brrr.NewReader(bytes.NewReader(raw)))
+	case "zstd":
+		zr, err := zstd.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		return io.ReadAll(zr)
+	case "deflate":
+		zr, err := zlib.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		return io.ReadAll(zr)
+	case "snappy":
+		return snappy.Decode(nil, raw)
+	}
+	return raw, nil
+}
 
 // seenRequest records what one arrival at the server looked like.
 type seenRequest struct {
@@ -49,30 +81,13 @@ func newCaptureServer(t *testing.T, responses ...int) *captureServer {
 			body:            string(raw),
 			contentLength:   r.ContentLength,
 		}
-		switch seen.contentEncoding {
-		case "gzip":
-			zr, gzErr := gzip.NewReader(bytes.NewReader(raw))
-			if gzErr != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(`{"error":{"message":"not gzip"}}`))
-				return
-			}
-			inflated, gzErr := io.ReadAll(zr)
-			if gzErr != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(`{"error":{"message":"bad gzip"}}`))
-				return
-			}
-			seen.body = string(inflated)
-		case "br":
-			inflated, brErr := io.ReadAll(brrr.NewReader(bytes.NewReader(raw)))
-			if brErr != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(`{"error":{"message":"bad brotli"}}`))
-				return
-			}
-			seen.body = string(inflated)
+		inflated, inflateErr := inflate(seen.contentEncoding, raw)
+		if inflateErr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"cannot read body"}}`))
+			return
 		}
+		seen.body = string(inflated)
 
 		cs.mu.Lock()
 		cs.requests = append(cs.requests, seen)
@@ -212,6 +227,45 @@ func TestRequestCompression(t *testing.T) {
 			"the server must be able to inflate what it was given")
 	})
 
+	t.Run("zstd is used when preferred", func(t *testing.T) {
+		t.Parallel()
+		cs := newCaptureServer(t)
+
+		generate(t, providerFor(t, cs, WithRequestCompression(fantasy.RequestEncodingZstd)), longPrompt())
+
+		received := cs.received()
+		require.Len(t, received, 1, "a server that reads zstd needs no retry")
+		require.Equal(t, "zstd", received[0].contentEncoding)
+		require.Contains(t, received[0].body, `"model":"test-model"`,
+			"the server must be able to inflate what it was given")
+	})
+
+	t.Run("deflate is used when preferred", func(t *testing.T) {
+		t.Parallel()
+		cs := newCaptureServer(t)
+
+		generate(t, providerFor(t, cs, WithRequestCompression(fantasy.RequestEncodingDeflate)), longPrompt())
+
+		received := cs.received()
+		require.Len(t, received, 1, "a server that reads deflate needs no retry")
+		require.Equal(t, "deflate", received[0].contentEncoding)
+		require.Contains(t, received[0].body, `"model":"test-model"`,
+			"the server must be able to inflate what it was given")
+	})
+
+	t.Run("snappy is used when preferred", func(t *testing.T) {
+		t.Parallel()
+		cs := newCaptureServer(t)
+
+		generate(t, providerFor(t, cs, WithRequestCompression(fantasy.RequestEncodingSnappy)), longPrompt())
+
+		received := cs.received()
+		require.Len(t, received, 1, "a server that reads snappy needs no retry")
+		require.Equal(t, "snappy", received[0].contentEncoding)
+		require.Contains(t, received[0].body, `"model":"test-model"`,
+			"the server must be able to inflate what it was given")
+	})
+
 	t.Run("a server that cannot read brotli gets the next encoding", func(t *testing.T) {
 		t.Parallel()
 		cs := newCaptureServer(t, http.StatusUnsupportedMediaType, http.StatusOK)
@@ -313,212 +367,4 @@ func TestRequestCompression(t *testing.T) {
 			require.Equal(t, "gzip", received[0].contentEncoding)
 		})
 	}
-}
-
-// The compressor must not disturb the framing the SDK established: it declares
-// the compressed length and keeps the body replayable.
-func TestRequestWithBody(t *testing.T) {
-	t.Parallel()
-
-	original, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://example.invalid", strings.NewReader(`{"a":"b"}`))
-	require.NoError(t, err)
-	original.Header.Set("Content-Type", "application/json")
-	original.ContentLength = 9
-
-	compressed := requestWithBody(original, []byte("gzipped"), "gzip")
-
-	require.Equal(t, "gzip", compressed.Header.Get("Content-Encoding"))
-	require.EqualValues(t, 7, compressed.ContentLength,
-		"a stale length makes net/http drop the request")
-	require.NotEmpty(t, compressed.Header.Get("Content-Type"))
-
-	replay, err := compressed.GetBody()
-	require.NoError(t, err)
-	replayed, err := io.ReadAll(replay)
-	require.NoError(t, err)
-	require.Equal(t, "gzipped", string(replayed))
-
-	plain := requestWithBody(original, []byte("plain"), "")
-	require.Empty(t, plain.Header.Get("Content-Encoding"))
-
-	require.Equal(t, "", original.Header.Get("Content-Encoding"),
-		"the caller's request is never modified")
-
-	plainBody, err := io.ReadAll(original.Body)
-	require.NoError(t, err)
-	require.Equal(t, `{"a":"b"}`, string(plainBody), "the caller's body is still there")
-}
-
-func TestGzipForWire(t *testing.T) {
-	t.Parallel()
-
-	t.Run("repetitive JSON compresses", func(t *testing.T) {
-		t.Parallel()
-		body := []byte(`{"text":"` + strings.Repeat("hello world ", 500) + `"}`)
-		out, ok := gzipForWire(body)
-		require.True(t, ok)
-		require.Less(t, len(out), len(body)/2)
-	})
-
-	t.Run("incompressible input is declined", func(t *testing.T) {
-		t.Parallel()
-		// Random bytes do not deflate. Sending them gzip-wrapped would spend
-		// the header and the server's inflation for nothing, so the body goes
-		// up exactly as it came.
-		body := make([]byte, 1<<14)
-		_, err := rand.Read(body)
-		require.NoError(t, err)
-
-		out, ok := gzipForWire(body)
-		require.False(t, ok)
-		require.Empty(t, out)
-	})
-}
-
-func TestBrotliForWire(t *testing.T) {
-	t.Parallel()
-
-	t.Run("repetitive JSON compresses and round-trips", func(t *testing.T) {
-		t.Parallel()
-		body := []byte(`{"text":"` + strings.Repeat("hello world ", 500) + `"}`)
-		out, ok := brotliForWire(body)
-		require.True(t, ok)
-		require.Less(t, len(out), len(body)/2)
-
-		// The bytes must be a brotli stream any conforming decoder can read,
-		// not merely something our own encoder recognizes.
-		back, err := brrr.Decompress(out)
-		require.NoError(t, err)
-		require.Equal(t, body, back)
-	})
-
-	t.Run("incompressible input is declined", func(t *testing.T) {
-		t.Parallel()
-		body := make([]byte, 1<<14)
-		_, err := rand.Read(body)
-		require.NoError(t, err)
-
-		out, ok := brotliForWire(body)
-		require.False(t, ok)
-		require.Empty(t, out)
-	})
-}
-
-func TestCompressedBodyCandidate(t *testing.T) {
-	t.Parallel()
-
-	// Past the floor, so the checks below are being tested for what they
-	// actually gate on rather than for size.
-	big := `{"a":"` + strings.Repeat("x", requestCompressionMinBytes) + `"}`
-
-	tests := []struct {
-		name     string
-		method   string
-		body     io.Reader
-		ctype    string
-		encoding string
-		clearGet bool
-		want     bool
-	}{
-		{"json body", http.MethodPost, strings.NewReader(big), "application/json", "", false, true},
-		{"json with parameters", http.MethodPost, strings.NewReader(big), "application/json; charset=utf-8", "", false, true},
-		{"empty body", http.MethodPost, nil, "application/json", "", false, false},
-		{"already encoded", http.MethodPost, strings.NewReader(big), "application/json", "gzip", false, false},
-		{"not json", http.MethodPost, strings.NewReader(big), "multipart/form-data", "", false, false},
-		{"body with no way to replay it", http.MethodPost, strings.NewReader(big), "application/json", "", true, false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			req, err := http.NewRequestWithContext(t.Context(), tt.method, "http://example.invalid", tt.body)
-			require.NoError(t, err)
-			if tt.ctype != "" {
-				req.Header.Set("Content-Type", tt.ctype)
-			}
-			if tt.encoding != "" {
-				req.Header.Set("Content-Encoding", tt.encoding)
-			}
-			if req.Body != nil {
-				req.ContentLength = int64(len(big))
-			}
-			if tt.clearGet {
-				req.GetBody = nil
-			}
-
-			_, got := compressedBodyCandidate(req)
-			require.Equal(t, tt.want, got)
-			if req.Body != nil {
-				remaining, _ := io.ReadAll(req.Body)
-				require.Equal(t, len(big), len(remaining),
-					"probing a body must not consume the caller's copy")
-			}
-		})
-	}
-
-	t.Run("too short to be worth it", func(t *testing.T) {
-		t.Parallel()
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://example.invalid", strings.NewReader(`{"a":1}`))
-		require.NoError(t, err)
-		req.Header.Set("Content-Type", "application/json")
-		req.ContentLength = 7
-
-		_, ok := compressedBodyCandidate(req)
-		require.False(t, ok)
-	})
-}
-
-// Enabling compression without supplying a client must not quietly drop the
-// SDK's own defaults.
-func TestWithRequestCompressionKeepsClientBehavior(t *testing.T) {
-	t.Parallel()
-
-	t.Run("no client supplied", func(t *testing.T) {
-		t.Parallel()
-		wrapped := withRequestCompression(nil, newRequestCompressor([]RequestEncoding{EncodingGzip}))
-		client, ok := wrapped.(*http.Client)
-		require.True(t, ok, "a native client keeps the SDK's redirect and origin handling")
-
-		transport, ok := client.Transport.(*compressingTransport)
-		require.True(t, ok)
-		inner, ok := transport.base.(*http.Transport)
-		require.True(t, ok)
-		require.Equal(t, sdkDefaultResponseHeaderTimeout, inner.ResponseHeaderTimeout)
-	})
-
-	t.Run("caller client", func(t *testing.T) {
-		t.Parallel()
-		supplied := &http.Client{Transport: &countingRoundTripper{}, Timeout: 30}
-		wrapped := withRequestCompression(supplied, newRequestCompressor([]RequestEncoding{EncodingGzip}))
-		client, ok := wrapped.(*http.Client)
-		require.True(t, ok)
-		require.EqualValues(t, 30, client.Timeout, "the caller's settings survive")
-
-		transport, ok := client.Transport.(*compressingTransport)
-		require.True(t, ok)
-		_, ok = transport.base.(*countingRoundTripper)
-		require.True(t, ok, "a caller's own transport stays in the path")
-
-		require.NotSame(t, supplied, client)
-	})
-
-	t.Run("bespoke doer", func(t *testing.T) {
-		t.Parallel()
-		wrapped := withRequestCompression(&countingClient{}, newRequestCompressor([]RequestEncoding{EncodingGzip}))
-		_, ok := wrapped.(*compressingClient)
-		require.True(t, ok)
-	})
-}
-
-type countingRoundTripper struct{}
-
-func (countingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
-	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
-}
-
-type countingClient struct{ calls int }
-
-func (c *countingClient) Do(*http.Request) (*http.Response, error) {
-	c.calls++
-	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
 }

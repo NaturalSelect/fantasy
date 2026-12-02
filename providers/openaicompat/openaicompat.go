@@ -92,10 +92,12 @@ func WithHTTPClient(client option.HTTPClient) Option {
 }
 
 // RequestEncoding identifies a Content-Encoding the compressor can put on a
-// JSON request body. See [openai.RequestEncoding].
+// JSON request body. It is [fantasy.RequestEncoding].
 type RequestEncoding = openai.RequestEncoding
 
-// The encodings [WithRequestCompression] accepts.
+// The encodings this package has always named. [WithRequestCompression] also
+// accepts [fantasy.RequestEncodingZstd], [fantasy.RequestEncodingDeflate] and
+// [fantasy.RequestEncodingSnappy].
 const (
 	EncodingGzip   = openai.EncodingGzip
 	EncodingBrotli = openai.EncodingBrotli
@@ -104,8 +106,9 @@ const (
 // WithRequestCompression compresses JSON request bodies, for
 // OpenAI-compatible servers that accept a Content-Encoding, using the
 // encodings given, most preferred first. Off by default; see
-// [openai.WithRequestCompression] for the fallback that keeps an
-// uncompressed request working either way.
+// [openai.WithRequestCompression] for what is known about which servers read
+// which encoding, and for the fallback that keeps an uncompressed request
+// working when a server answers 415.
 func WithRequestCompression(encodings ...RequestEncoding) Option {
 	return func(o *options) {
 		o.openaiOptions = append(o.openaiOptions, openai.WithRequestCompression(encodings...))

@@ -19,6 +19,7 @@ import (
 	"charm.land/fantasy/object"
 	"charm.land/fantasy/providers/anthropic"
 	"charm.land/fantasy/providers/internal/httpheaders"
+	"charm.land/fantasy/providers/internal/requestcompress"
 	"charm.land/fantasy/schema"
 	"cloud.google.com/go/auth"
 	"github.com/charmbracelet/x/exp/slice"
@@ -37,18 +38,19 @@ type provider struct {
 type ToolCallIDFunc = func() string
 
 type options struct {
-	apiKey         string
-	name           string
-	baseURL        string
-	headers        map[string]string
-	userAgent      string
-	client         *http.Client
-	backend        genai.Backend
-	project        string
-	location       string
-	skipAuth       bool
-	toolCallIDFunc ToolCallIDFunc
-	objectMode     fantasy.ObjectMode
+	apiKey            string
+	name              string
+	baseURL           string
+	headers           map[string]string
+	userAgent         string
+	client            *http.Client
+	requestCompressor *requestcompress.Compressor
+	backend           genai.Backend
+	project           string
+	location          string
+	skipAuth          bool
+	toolCallIDFunc    ToolCallIDFunc
+	objectMode        fantasy.ObjectMode
 }
 
 // Option defines a function that configures Google provider options.
@@ -133,6 +135,33 @@ func WithHTTPClient(client *http.Client) Option {
 	}
 }
 
+// WithRequestCompression compresses JSON request bodies of at least a
+// kilobyte, using the encodings given, most preferred first. No encodings is
+// equivalent to gzip alone.
+//
+// It is off by default. The Gemini API is known to read gzip only from
+// community testing, not from Google's documentation, and Vertex AI has not
+// been verified at all; no other encoding is known to be read by either. A
+// server that cannot read the encoding answers 400 or 415, and only a 415 is
+// retried.
+//
+// Claude models served through this provider are sent by the Anthropic SDK
+// and are not compressed.
+//
+// A 415 answer to a compressed body falls back to the next encoding, then to
+// an uncompressed request. The first encoding the server accepts is
+// remembered, so the cascade is paid once per provider, not once per request.
+// A 400 can reject the parameters rather than the encoding, and a 429 or a 5xx
+// can arrive after a request was served and charged, so none of them is
+// replayed.
+func WithRequestCompression(encodings ...fantasy.RequestEncoding) Option {
+	return func(o *options) {
+		// One compressor for the whole provider: every client built from it
+		// shares what the server accepted rather than re-learning it.
+		o.requestCompressor = requestcompress.New(encodings)
+	}
+}
+
 // WithToolCallIDFunc sets the function that generates a tool call ID.
 func WithToolCallIDFunc(f ToolCallIDFunc) Option {
 	return func(o *options) {
@@ -194,6 +223,10 @@ func (a *provider) newClientForBackend(ctx context.Context, backend genai.Backen
 		APIKey:     a.options.apiKey,
 		Project:    a.options.project,
 		Location:   a.options.location,
+	}
+	// NOTE: Compression sits inside the error transport so that it only sees the answer left after any 415 fallback.
+	if a.options.requestCompressor != nil {
+		cc.HTTPClient.Transport = a.options.requestCompressor.WrapTransport(cc.HTTPClient.Transport)
 	}
 	cc.HTTPClient.Transport = errorResponseTransport{base: cc.HTTPClient.Transport}
 	if a.options.skipAuth {

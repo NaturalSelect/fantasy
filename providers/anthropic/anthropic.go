@@ -19,6 +19,7 @@ import (
 	"charm.land/fantasy"
 	"charm.land/fantasy/object"
 	"charm.land/fantasy/providers/internal/httpheaders"
+	"charm.land/fantasy/providers/internal/requestcompress"
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/bedrock"
 	"github.com/anthropics/anthropic-sdk-go/option"
@@ -156,6 +157,8 @@ type options struct {
 	userAgent string
 	client    option.HTTPClient
 
+	requestCompressor *requestcompress.Compressor
+
 	vertexProject  string
 	vertexLocation string
 	skipAuth       bool
@@ -164,6 +167,11 @@ type options struct {
 	bedrockRegion string
 
 	objectMode fantasy.ObjectMode
+}
+
+// usesVertex reports whether requests go to Vertex AI.
+func (o options) usesVertex() bool {
+	return o.vertexProject != "" && o.vertexLocation != ""
 }
 
 type provider struct {
@@ -288,10 +296,15 @@ func (a *provider) LanguageModel(ctx context.Context, modelID string) (fantasy.L
 	for key, value := range resolved {
 		clientOptions = append(clientOptions, option.WithHeader(key, value))
 	}
-	if a.options.client != nil {
-		clientOptions = append(clientOptions, option.WithHTTPClient(a.options.client))
+	httpClient := a.options.client
+	// NOTE: Bedrock signs the body in a middleware that runs before the transport, so compressing there breaks the signature.
+	if a.options.requestCompressor != nil && !a.options.useBedrock && !a.options.usesVertex() {
+		httpClient = a.options.requestCompressor.WrapDoer(httpClient)
 	}
-	if a.options.vertexProject != "" && a.options.vertexLocation != "" {
+	if httpClient != nil {
+		clientOptions = append(clientOptions, option.WithHTTPClient(httpClient))
+	}
+	if a.options.usesVertex() {
 		var credentials *google.Credentials
 		if a.options.skipAuth {
 			credentials = &google.Credentials{TokenSource: &googleDummyTokenSource{}}
