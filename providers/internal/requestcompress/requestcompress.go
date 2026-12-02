@@ -12,9 +12,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
+	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,27 +61,83 @@ type Doer interface {
 	Do(*http.Request) (*http.Response, error)
 }
 
-// codec pairs a Content-Encoding name with its encoder.
+type encodeFunc func([]byte) ([]byte, error)
+
+// codec pairs a Content-Encoding name with the levels it accepts. The
+// encoding's levels are documented on [fantasy.RequestEncoding].
 type codec struct {
-	name   string
-	encode func([]byte) ([]byte, error)
+	name string
+	// encoderAt returns the encoder for level, "" meaning the codec's
+	// default. The error says which levels the codec accepts.
+	encoderAt func(level string) (encodeFunc, error)
 }
 
 var codecs = map[fantasy.RequestEncoding]codec{
-	fantasy.RequestEncodingGzip:    {name: "gzip", encode: encodeGzip},
-	fantasy.RequestEncodingBrotli:  {name: "br", encode: encodeBrotli},
-	fantasy.RequestEncodingZstd:    {name: "zstd", encode: encodeZstd},
-	fantasy.RequestEncodingDeflate: {name: "deflate", encode: encodeDeflate},
-	fantasy.RequestEncodingSnappy:  {name: "snappy", encode: encodeSnappy},
+	fantasy.RequestEncodingGzip: {name: "gzip", encoderAt: numericLevels(1, 9, gzipLevel, encodeGzip)},
+	// NOTE: brrr.Compress is one-shot and takes the exact input size as its size hint, so no writer is needed for a body already in memory.
+	fantasy.RequestEncodingBrotli:  {name: "br", encoderAt: numericLevels(brrr.BestSpeed, brrr.BestCompression, brotliLevel, brrr.Compress)},
+	fantasy.RequestEncodingZstd:    {name: "zstd", encoderAt: zstdEncoderAt},
+	fantasy.RequestEncodingDeflate: {name: "deflate", encoderAt: numericLevels(1, 9, deflateLevel, encodeDeflate)},
+	fantasy.RequestEncodingSnappy:  {name: "snappy", encoderAt: snappyEncoderAt},
+}
+
+// choice is a codec with its level settled.
+type choice struct {
+	name   string
+	encode encodeFunc
+}
+
+// choiceAt settles c at level, "" meaning the codec's default.
+func (c codec) choiceAt(level string) (choice, error) {
+	encode, err := c.encoderAt(level)
+	if err != nil {
+		return choice{}, err
+	}
+	return choice{name: c.name, encode: encode}, nil
 }
 
 // forWire compresses body, reporting whether the result is worth sending.
-func (c codec) forWire(body []byte) ([]byte, bool) {
+func (c choice) forWire(body []byte) ([]byte, bool) {
 	out, err := c.encode(body)
 	if err != nil || !worthSending(body, out) {
 		return nil, false
 	}
 	return out, true
+}
+
+// numericLevels accepts the whole numbers from lowest to highest as levels,
+// and fallback when no level is given.
+func numericLevels(lowest, highest, fallback int, encode func(body []byte, level int) ([]byte, error)) func(string) (encodeFunc, error) {
+	return func(level string) (encodeFunc, error) {
+		n := fallback
+		if level != "" {
+			var err error
+			n, err = strconv.Atoi(level)
+			if err != nil || n < lowest || n > highest {
+				return nil, fmt.Errorf("must be a whole number from %d to %d", lowest, highest)
+			}
+		}
+		return func(body []byte) ([]byte, error) { return encode(body, n) }, nil
+	}
+}
+
+func zstdEncoderAt(level string) (encodeFunc, error) {
+	selected := zstd.SpeedDefault
+	if level != "" {
+		known, parsed := zstd.EncoderLevelFromString(level)
+		if !known {
+			return nil, errors.New(`must be "fastest", "default", "better" or "best"`)
+		}
+		selected = parsed
+	}
+	return func(body []byte) ([]byte, error) { return encodeZstd(body, selected) }, nil
+}
+
+func snappyEncoderAt(level string) (encodeFunc, error) {
+	if level != "" {
+		return nil, errors.New("snappy has no levels")
+	}
+	return encodeSnappy, nil
 }
 
 // worthSending is the one place that decides whether a compressed body goes
@@ -90,27 +150,101 @@ func worthSending(original, compressed []byte) bool {
 		len(original) <= maxInflationRatio*len(compressed)
 }
 
-// Compressor carries the encoding preference list and what the server has
-// accepted so far. One Compressor should serve every request to a server, so
-// that what it accepted is learned once.
+// Compressor carries the encodings to try and what the server has accepted so
+// far. One Compressor should serve every request to a server, so that what it
+// accepted is learned once.
 type Compressor struct {
-	preferences []fantasy.RequestEncoding
+	choices []choice
 
-	// settled is the index into preferences of the encoding the server
-	// accepted, or len(preferences) when only plain bodies get through. It
+	// settled is the index into choices of the encoding the server
+	// accepted, or len(choices) when only plain bodies get through. It
 	// starts at 0 and is stored on the first non-refusal answer, so a server
 	// that speaks gzip but not brotli costs one refused request per client
 	// rather than one per request.
 	settled atomic.Int64
 }
 
-// New builds a Compressor over an encoding preference list, most preferred
-// first. No encodings is equivalent to gzip alone.
-func New(preferences []fantasy.RequestEncoding) *Compressor {
-	if len(preferences) == 0 {
-		preferences = []fantasy.RequestEncoding{fantasy.RequestEncodingGzip}
+// Settings collects what a provider's options asked for, in whatever order
+// they came, until the provider's New builds the Compressor from it.
+type Settings struct {
+	enabled   bool
+	encodings []fantasy.RequestEncoding
+	levels    map[fantasy.RequestEncoding]string
+}
+
+// Enable turns compression on, over an encoding preference list, most
+// preferred first.
+func (s *Settings) Enable(encodings []fantasy.RequestEncoding) {
+	s.enabled = true
+	s.encodings = slices.Clone(encodings)
+}
+
+// SetLevel asks for encoding to be compressed at level. The last level set
+// for an encoding wins. It does not turn compression on.
+func (s *Settings) SetLevel(encoding fantasy.RequestEncoding, level string) {
+	if s.levels == nil {
+		s.levels = map[fantasy.RequestEncoding]string{}
 	}
-	return &Compressor{preferences: slices.Clone(preferences)}
+	s.levels[encoding] = level
+}
+
+// Build checks the levels and returns the Compressor, or nil when compression
+// was never enabled. Every level is checked even when compression is off or
+// the encoding is not among those preferred, so a mistake is reported rather
+// than waiting for the option that would use it. Enabling without naming an
+// encoding is equivalent to gzip alone.
+func (s Settings) Build() (*Compressor, error) {
+	chosen := make(map[fantasy.RequestEncoding]choice, len(s.levels))
+	for _, encoding := range slices.Sorted(maps.Keys(s.levels)) {
+		level := s.levels[encoding]
+		known, ok := codecs[encoding]
+		if !ok {
+			return nil, &fantasy.Error{
+				Title:   "invalid argument",
+				Message: fmt.Sprintf("request compression level %q set for unknown request encoding %d", level, encoding),
+			}
+		}
+		if level == "" {
+			return nil, &fantasy.Error{
+				Title:   "invalid argument",
+				Message: fmt.Sprintf("request compression level for %s is empty", known.name),
+			}
+		}
+		selected, err := known.choiceAt(level)
+		if err != nil {
+			return nil, &fantasy.Error{
+				Title:   "invalid argument",
+				Message: fmt.Sprintf("request compression level %q for %s: %v", level, known.name, err),
+				Cause:   err,
+			}
+		}
+		chosen[encoding] = selected
+	}
+
+	if !s.enabled {
+		return nil, nil
+	}
+
+	encodings := s.encodings
+	if len(encodings) == 0 {
+		encodings = []fantasy.RequestEncoding{fantasy.RequestEncodingGzip}
+	}
+	compressor := &Compressor{}
+	for _, encoding := range encodings {
+		known, ok := codecs[encoding]
+		if !ok {
+			continue
+		}
+		selected, ok := chosen[encoding]
+		if !ok {
+			var err error
+			if selected, err = known.choiceAt(""); err != nil {
+				return nil, err
+			}
+		}
+		compressor.choices = append(compressor.choices, selected)
+	}
+	return compressor, nil
 }
 
 // WrapTransport returns a RoundTripper that compresses request bodies before
@@ -164,18 +298,15 @@ func (c *Compressor) send(req *http.Request, send func(*http.Request) (*http.Res
 	}
 
 	start := int(c.settled.Load())
-	if start >= len(c.preferences) {
+	if start >= len(c.choices) {
 		// Only plain bodies ever got through. Skipping the cascade also
 		// skips the encoding cost for a server that would refuse it.
 		return send(req)
 	}
 
 	attempted := false
-	for i := start; i < len(c.preferences); i++ {
-		selected, known := codecs[c.preferences[i]]
-		if !known {
-			continue
-		}
+	for i := start; i < len(c.choices); i++ {
+		selected := c.choices[i]
 		compressed, ok := selected.forWire(body)
 		if !ok {
 			continue
@@ -207,7 +338,7 @@ func (c *Compressor) send(req *http.Request, send func(*http.Request) (*http.Res
 	// every encoder declined says nothing about the server, and a plain
 	// answer that is itself a refusal says nothing either.
 	if attempted && !bodyRejected(res) {
-		c.settled.Store(int64(len(c.preferences)))
+		c.settled.Store(int64(len(c.choices)))
 	}
 	return res, nil
 }
@@ -300,36 +431,39 @@ func encodeThroughWriter(body []byte, newWriter func(io.Writer) (io.WriteCloser,
 	return buf.Bytes(), nil
 }
 
-func encodeGzip(body []byte) ([]byte, error) {
+func encodeGzip(body []byte, level int) ([]byte, error) {
 	return encodeThroughWriter(body, func(w io.Writer) (io.WriteCloser, error) {
-		return gzip.NewWriterLevel(w, gzipLevel)
+		return gzip.NewWriterLevel(w, level)
 	})
 }
 
 // encodeDeflate writes the zlib format that RFC 9110 means by "deflate", not
 // raw DEFLATE.
-func encodeDeflate(body []byte) ([]byte, error) {
+func encodeDeflate(body []byte, level int) ([]byte, error) {
 	return encodeThroughWriter(body, func(w io.Writer) (io.WriteCloser, error) {
-		return zlib.NewWriterLevel(w, deflateLevel)
+		return zlib.NewWriterLevel(w, level)
 	})
 }
 
-// encodeBrotli uses the one-shot API, which feeds the encoder the exact input
-// size as its SizeHint, so no writer or pooled buffer is needed for a body
-// that is already in memory.
-func encodeBrotli(body []byte) ([]byte, error) {
-	return brrr.Compress(body, brotliLevel)
-}
+// zstdEncoders holds one lazily built encoder per level, shared process-wide:
+// an Encoder used only through EncodeAll is safe for concurrent use and costs
+// nothing between calls. The map is filled at initialization and only read
+// afterwards. The default level matches `zstd -3`, the level OpenAI's
+// documentation uses.
+var zstdEncoders = func() map[zstd.EncoderLevel]func() (*zstd.Encoder, error) {
+	encoders := map[zstd.EncoderLevel]func() (*zstd.Encoder, error){}
+	for _, level := range []zstd.EncoderLevel{
+		zstd.SpeedFastest, zstd.SpeedDefault, zstd.SpeedBetterCompression, zstd.SpeedBestCompression,
+	} {
+		encoders[level] = sync.OnceValues(func() (*zstd.Encoder, error) {
+			return zstd.NewWriter(nil, zstd.WithEncoderLevel(level))
+		})
+	}
+	return encoders
+}()
 
-// zstdEncoder is shared because an Encoder used only through EncodeAll is safe
-// for concurrent use and costs nothing between calls. SpeedDefault matches
-// `zstd -3`, the level OpenAI's documentation uses.
-var zstdEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
-	return zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
-})
-
-func encodeZstd(body []byte) ([]byte, error) {
-	encoder, err := zstdEncoder()
+func encodeZstd(body []byte, level zstd.EncoderLevel) ([]byte, error) {
+	encoder, err := zstdEncoders[level]()
 	if err != nil {
 		return nil, err
 	}

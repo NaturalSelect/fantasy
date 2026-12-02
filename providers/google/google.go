@@ -38,19 +38,20 @@ type provider struct {
 type ToolCallIDFunc = func() string
 
 type options struct {
-	apiKey            string
-	name              string
-	baseURL           string
-	headers           map[string]string
-	userAgent         string
-	client            *http.Client
-	requestCompressor *requestcompress.Compressor
-	backend           genai.Backend
-	project           string
-	location          string
-	skipAuth          bool
-	toolCallIDFunc    ToolCallIDFunc
-	objectMode        fantasy.ObjectMode
+	apiKey             string
+	name               string
+	baseURL            string
+	headers            map[string]string
+	userAgent          string
+	client             *http.Client
+	requestCompression requestcompress.Settings
+	requestCompressor  *requestcompress.Compressor
+	backend            genai.Backend
+	project            string
+	location           string
+	skipAuth           bool
+	toolCallIDFunc     ToolCallIDFunc
+	objectMode         fantasy.ObjectMode
 }
 
 // Option defines a function that configures Google provider options.
@@ -69,6 +70,14 @@ func New(opts ...Option) (fantasy.Provider, error) {
 	}
 
 	options.name = cmp.Or(options.name, Name)
+
+	compressor, err := options.requestCompression.Build()
+	if err != nil {
+		return nil, err
+	}
+	// One compressor for the whole provider: every client built from it shares
+	// what the server accepted rather than re-learning it.
+	options.requestCompressor = compressor
 
 	return &provider{
 		options: options,
@@ -156,9 +165,22 @@ func WithHTTPClient(client *http.Client) Option {
 // replayed.
 func WithRequestCompression(encodings ...fantasy.RequestEncoding) Option {
 	return func(o *options) {
-		// One compressor for the whole provider: every client built from it
-		// shares what the server accepted rather than re-learning it.
-		o.requestCompressor = requestcompress.New(encodings)
+		o.requestCompression.Enable(encodings)
+	}
+}
+
+// WithRequestCompressionLevel sets the compression level for one encoding. The
+// levels each encoding accepts are documented on [fantasy.RequestEncoding];
+// without this option an encoding uses its default level.
+//
+// A level the encoding does not accept makes New return an error, whether or
+// not compression is enabled and whether or not the encoding is among those
+// listed in [WithRequestCompression]. This option alone does not enable
+// compression, and it may come before or after [WithRequestCompression]. When
+// an encoding is given a level more than once, the last one wins.
+func WithRequestCompressionLevel(encoding fantasy.RequestEncoding, level string) Option {
+	return func(o *options) {
+		o.requestCompression.SetLevel(encoding, level)
 	}
 }
 

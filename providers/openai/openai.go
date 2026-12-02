@@ -35,6 +35,7 @@ type options struct {
 	headers              map[string]string
 	userAgent            string
 	client               option.HTTPClient
+	requestCompression   requestcompress.Settings
 	requestCompressor    *requestcompress.Compressor
 	sdkOptions           []option.RequestOption
 	objectMode           fantasy.ObjectMode
@@ -63,6 +64,14 @@ func New(opts ...Option) (fantasy.Provider, error) {
 	if providerOptions.project != "" {
 		providerOptions.headers["OpenAi-Project"] = providerOptions.project
 	}
+
+	compressor, err := providerOptions.requestCompression.Build()
+	if err != nil {
+		return nil, err
+	}
+	// One compressor for the whole provider: every model built from it shares
+	// what the server accepted rather than re-learning it.
+	providerOptions.requestCompressor = compressor
 
 	return &provider{options: providerOptions}, nil
 }

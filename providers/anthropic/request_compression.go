@@ -2,7 +2,6 @@ package anthropic
 
 import (
 	"charm.land/fantasy"
-	"charm.land/fantasy/providers/internal/requestcompress"
 )
 
 // WithRequestCompression compresses JSON request bodies of at least a
@@ -25,8 +24,21 @@ import (
 // replayed.
 func WithRequestCompression(encodings ...fantasy.RequestEncoding) Option {
 	return func(o *options) {
-		// One compressor for the whole provider: every model built from it
-		// shares what the server accepted rather than re-learning it.
-		o.requestCompressor = requestcompress.New(encodings)
+		o.requestCompression.Enable(encodings)
+	}
+}
+
+// WithRequestCompressionLevel sets the compression level for one encoding. The
+// levels each encoding accepts are documented on [fantasy.RequestEncoding];
+// without this option an encoding uses its default level.
+//
+// A level the encoding does not accept makes New return an error, whether or
+// not compression is enabled and whether or not the encoding is among those
+// listed in [WithRequestCompression]. This option alone does not enable
+// compression, and it may come before or after [WithRequestCompression]. When
+// an encoding is given a level more than once, the last one wins.
+func WithRequestCompressionLevel(encoding fantasy.RequestEncoding, level string) Option {
+	return func(o *options) {
+		o.requestCompression.SetLevel(encoding, level)
 	}
 }

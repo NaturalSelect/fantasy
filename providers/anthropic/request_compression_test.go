@@ -21,6 +21,7 @@ type seenRequest struct {
 	path            string
 	contentEncoding string
 	body            string
+	wire            []byte
 }
 
 // compressionServer answers with the statuses in responses, one per arrival,
@@ -40,7 +41,7 @@ func newCompressionServer(t *testing.T, responses ...int) *compressionServer {
 		raw, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
 
-		seen := seenRequest{path: r.URL.Path, contentEncoding: r.Header.Get("Content-Encoding"), body: string(raw)}
+		seen := seenRequest{path: r.URL.Path, contentEncoding: r.Header.Get("Content-Encoding"), body: string(raw), wire: raw}
 		if seen.contentEncoding == "gzip" {
 			zr, gzErr := gzip.NewReader(bytes.NewReader(raw))
 			require.NoError(t, gzErr)
@@ -213,6 +214,39 @@ func TestRequestCompression(t *testing.T) {
 		received := cs.received()
 		require.Len(t, received, 1, "the request must reach the server for this test to prove anything")
 		require.Empty(t, received[0].contentEncoding, "a signed body cannot be rewritten in transit")
+	})
+
+	t.Run("a level is applied", func(t *testing.T) {
+		t.Parallel()
+		cs := newCompressionServer(t)
+		p, err := New(
+			WithAPIKey("k"),
+			WithBaseURL(cs.server.URL),
+			WithRequestCompression(),
+			WithRequestCompressionLevel(fantasy.RequestEncodingGzip, "9"),
+		)
+		require.NoError(t, err)
+
+		require.NoError(t, generate(t, p))
+
+		received := cs.received()
+		require.Len(t, received, 1)
+		require.Equal(t, "gzip", received[0].contentEncoding)
+		// RFC 1952 XFL, byte 8 of a gzip stream: 2 for the best level.
+		require.Equal(t, byte(2), received[0].wire[8])
+	})
+
+	t.Run("New rejects a level the encoding does not accept", func(t *testing.T) {
+		t.Parallel()
+		_, err := New(
+			WithAPIKey("k"),
+			WithRequestCompression(),
+			WithRequestCompressionLevel(fantasy.RequestEncodingGzip, "0"),
+		)
+
+		var fantasyErr *fantasy.Error
+		require.ErrorAs(t, err, &fantasyErr)
+		require.Equal(t, "invalid argument", fantasyErr.Title)
 	})
 
 	t.Run("Vertex is never compressed", func(t *testing.T) {

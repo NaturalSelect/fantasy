@@ -115,6 +115,15 @@ func WithRequestCompression(encodings ...RequestEncoding) Option {
 	}
 }
 
+// WithRequestCompressionLevel sets the compression level for one encoding. See
+// [openai.WithRequestCompressionLevel], which also says what happens to a
+// level the encoding does not accept.
+func WithRequestCompressionLevel(encoding RequestEncoding, level string) Option {
+	return func(o *options) {
+		o.openaiOptions = append(o.openaiOptions, openai.WithRequestCompressionLevel(encoding, level))
+	}
+}
+
 // WithSDKOptions sets the SDK options for the OpenAI-compatible provider.
 func WithSDKOptions(opts ...option.RequestOption) Option {
 	return func(o *options) {

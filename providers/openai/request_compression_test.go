@@ -57,6 +57,7 @@ func inflate(encoding string, raw []byte) ([]byte, error) {
 type seenRequest struct {
 	contentEncoding string
 	body            string
+	wire            []byte
 	contentLength   int64
 }
 
@@ -79,6 +80,7 @@ func newCaptureServer(t *testing.T, responses ...int) *captureServer {
 		seen := seenRequest{
 			contentEncoding: r.Header.Get("Content-Encoding"),
 			body:            string(raw),
+			wire:            raw,
 			contentLength:   r.ContentLength,
 		}
 		inflated, inflateErr := inflate(seen.contentEncoding, raw)
@@ -365,6 +367,89 @@ func TestRequestCompression(t *testing.T) {
 			received := cs.received()
 			require.Len(t, received, 1, "a status that may follow real work must not be replayed")
 			require.Equal(t, "gzip", received[0].contentEncoding)
+		})
+	}
+}
+
+func TestRequestCompressionLevel(t *testing.T) {
+	t.Parallel()
+
+	// RFC 1952 XFL, byte 8 of a gzip stream: 4 for the fastest level, 2 for
+	// the best, 0 otherwise. It shows which level the encoder ran at.
+	const gzipXFLOffset = 8
+
+	t.Run("a level is applied", func(t *testing.T) {
+		t.Parallel()
+		cs := newCaptureServer(t)
+
+		generate(t, providerFor(t, cs,
+			WithRequestCompression(),
+			WithRequestCompressionLevel(EncodingGzip, "1"),
+		), longPrompt())
+
+		received := cs.received()
+		require.Len(t, received, 1)
+		require.Equal(t, "gzip", received[0].contentEncoding)
+		require.Equal(t, byte(4), received[0].wire[gzipXFLOffset])
+		require.Contains(t, received[0].body, `"model":"test-model"`)
+	})
+
+	t.Run("the order of the options does not matter", func(t *testing.T) {
+		t.Parallel()
+		cs := newCaptureServer(t)
+
+		generate(t, providerFor(t, cs,
+			WithRequestCompressionLevel(EncodingGzip, "9"),
+			WithRequestCompression(),
+		), longPrompt())
+
+		received := cs.received()
+		require.Len(t, received, 1)
+		require.Equal(t, byte(2), received[0].wire[gzipXFLOffset])
+	})
+
+	t.Run("a named zstd level is read by the server", func(t *testing.T) {
+		t.Parallel()
+		cs := newCaptureServer(t)
+
+		generate(t, providerFor(t, cs,
+			WithRequestCompression(fantasy.RequestEncodingZstd),
+			WithRequestCompressionLevel(fantasy.RequestEncodingZstd, "best"),
+		), longPrompt())
+
+		received := cs.received()
+		require.Len(t, received, 1)
+		require.Equal(t, "zstd", received[0].contentEncoding)
+		require.Contains(t, received[0].body, `"model":"test-model"`)
+	})
+
+	t.Run("a level alone does not enable compression", func(t *testing.T) {
+		t.Parallel()
+		cs := newCaptureServer(t)
+
+		generate(t, providerFor(t, cs, WithRequestCompressionLevel(EncodingGzip, "9")), longPrompt())
+
+		received := cs.received()
+		require.Len(t, received, 1)
+		require.Empty(t, received[0].contentEncoding)
+	})
+
+	for name, opts := range map[string][]Option{
+		"a level out of range":                      {WithRequestCompression(), WithRequestCompressionLevel(EncodingGzip, "10")},
+		"a level that is not a number":              {WithRequestCompression(), WithRequestCompressionLevel(EncodingBrotli, "fast")},
+		"a numeric zstd level":                      {WithRequestCompression(fantasy.RequestEncodingZstd), WithRequestCompressionLevel(fantasy.RequestEncodingZstd, "3")},
+		"a level for snappy":                        {WithRequestCompression(fantasy.RequestEncodingSnappy), WithRequestCompressionLevel(fantasy.RequestEncodingSnappy, "1")},
+		"an empty level":                            {WithRequestCompression(), WithRequestCompressionLevel(EncodingGzip, "")},
+		"a bad level while compression is off":      {WithRequestCompressionLevel(EncodingGzip, "0")},
+		"a bad level for an encoding not preferred": {WithRequestCompression(EncodingGzip), WithRequestCompressionLevel(EncodingBrotli, "12")},
+	} {
+		t.Run("New rejects "+name, func(t *testing.T) {
+			t.Parallel()
+			_, err := New(opts...)
+
+			var fantasyErr *fantasy.Error
+			require.ErrorAs(t, err, &fantasyErr)
+			require.Equal(t, "invalid argument", fantasyErr.Title)
 		})
 	}
 }

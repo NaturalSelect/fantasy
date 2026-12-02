@@ -157,7 +157,8 @@ type options struct {
 	userAgent string
 	client    option.HTTPClient
 
-	requestCompressor *requestcompress.Compressor
+	requestCompression requestcompress.Settings
+	requestCompressor  *requestcompress.Compressor
 
 	vertexProject  string
 	vertexLocation string
@@ -190,6 +191,14 @@ func New(opts ...Option) (fantasy.Provider, error) {
 	for _, o := range opts {
 		o(&providerOptions)
 	}
+
+	compressor, err := providerOptions.requestCompression.Build()
+	if err != nil {
+		return nil, err
+	}
+	// One compressor for the whole provider: every model built from it shares
+	// what the server accepted rather than re-learning it.
+	providerOptions.requestCompressor = compressor
 
 	if !providerOptions.useBedrock {
 		providerOptions.baseURL = cmp.Or(providerOptions.baseURL, DefaultURL)

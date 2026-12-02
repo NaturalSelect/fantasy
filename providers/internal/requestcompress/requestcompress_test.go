@@ -68,17 +68,37 @@ func prose(lines int) string {
 	return sb.String()
 }
 
+// levelChoice settles encoding at level, "" meaning the default.
+func levelChoice(t *testing.T, encoding fantasy.RequestEncoding, level string) choice {
+	t.Helper()
+	selected, err := codecs[encoding].choiceAt(level)
+	require.NoError(t, err)
+	return selected
+}
+
+// newCompressor builds a Compressor the way a provider does, with no levels
+// set.
+func newCompressor(t *testing.T, encodings ...fantasy.RequestEncoding) *Compressor {
+	t.Helper()
+	var settings Settings
+	settings.Enable(encodings)
+	compressor, err := settings.Build()
+	require.NoError(t, err)
+	return compressor
+}
+
 func TestCodecs(t *testing.T) {
 	t.Parallel()
 
 	for encoding, codec := range codecs {
 		t.Run(codec.name, func(t *testing.T) {
 			t.Parallel()
+			selected := levelChoice(t, encoding, "")
 
 			t.Run("repetitive JSON compresses and round-trips", func(t *testing.T) {
 				t.Parallel()
 				body := []byte(`{"text":"` + prose(300) + `"}`)
-				out, ok := codec.forWire(body)
+				out, ok := selected.forWire(body)
 				require.True(t, ok)
 				require.Less(t, len(out), len(body)*3/4)
 				require.Equal(t, body, decoders[encoding](t, out))
@@ -93,7 +113,7 @@ func TestCodecs(t *testing.T) {
 				_, err := rand.Read(body)
 				require.NoError(t, err)
 
-				out, ok := codec.forWire(body)
+				out, ok := selected.forWire(body)
 				require.False(t, ok)
 				require.Empty(t, out)
 			})
@@ -144,7 +164,7 @@ func TestWorthSending(t *testing.T) {
 		// A megabyte of one byte shrinks by far more than 100x, which a
 		// server enforcing that limit would answer with a 413.
 		body := bytes.Repeat([]byte{'a'}, 1<<20)
-		out, ok := codecs[fantasy.RequestEncodingZstd].forWire(body)
+		out, ok := levelChoice(t, fantasy.RequestEncodingZstd, "").forWire(body)
 		require.False(t, ok)
 		require.Empty(t, out)
 	})
@@ -213,7 +233,7 @@ func TestCompressorCascade(t *testing.T) {
 	t.Run("each refused encoding falls to the next, then to plain", func(t *testing.T) {
 		t.Parallel()
 		rs := newRecordingServer(t, "snappy", "deflate", "zstd", "br", "gzip")
-		client := &http.Client{Transport: New(all).WrapTransport(nil)}
+		client := &http.Client{Transport: newCompressor(t, all...).WrapTransport(nil)}
 
 		post(t, client, rs.server.URL)
 
@@ -223,7 +243,7 @@ func TestCompressorCascade(t *testing.T) {
 	t.Run("the first accepted encoding is remembered", func(t *testing.T) {
 		t.Parallel()
 		rs := newRecordingServer(t, "snappy", "deflate")
-		client := &http.Client{Transport: New(all).WrapTransport(nil)}
+		client := &http.Client{Transport: newCompressor(t, all...).WrapTransport(nil)}
 
 		post(t, client, rs.server.URL)
 		post(t, client, rs.server.URL)
@@ -234,7 +254,7 @@ func TestCompressorCascade(t *testing.T) {
 	t.Run("no preference means gzip", func(t *testing.T) {
 		t.Parallel()
 		rs := newRecordingServer(t)
-		client := &http.Client{Transport: New(nil).WrapTransport(nil)}
+		client := &http.Client{Transport: newCompressor(t).WrapTransport(nil)}
 
 		post(t, client, rs.server.URL)
 
@@ -245,7 +265,7 @@ func TestCompressorCascade(t *testing.T) {
 		t.Parallel()
 		rs := newRecordingServer(t)
 		unknown := fantasy.RequestEncoding(99)
-		client := &http.Client{Transport: New([]fantasy.RequestEncoding{unknown, fantasy.RequestEncodingGzip}).WrapTransport(nil)}
+		client := &http.Client{Transport: newCompressor(t, unknown, fantasy.RequestEncodingGzip).WrapTransport(nil)}
 
 		post(t, client, rs.server.URL)
 
@@ -256,13 +276,232 @@ func TestCompressorCascade(t *testing.T) {
 		t.Parallel()
 		rs := newRecordingServer(t)
 		preferences := []fantasy.RequestEncoding{fantasy.RequestEncodingGzip}
-		compressor := New(preferences)
+		var settings Settings
+		settings.Enable(preferences)
 		preferences[0] = fantasy.RequestEncodingZstd
+		compressor, err := settings.Build()
+		require.NoError(t, err)
 		client := &http.Client{Transport: compressor.WrapTransport(nil)}
 
 		post(t, client, rs.server.URL)
 
 		require.Equal(t, []string{"gzip"}, rs.seen())
+	})
+}
+
+func TestCodecLevels(t *testing.T) {
+	t.Parallel()
+
+	body := []byte(`{"text":"` + prose(2000) + `"}`)
+
+	valid := []struct {
+		encoding fantasy.RequestEncoding
+		level    string
+	}{
+		{fantasy.RequestEncodingGzip, "1"},
+		{fantasy.RequestEncodingGzip, "9"},
+		{fantasy.RequestEncodingDeflate, "1"},
+		{fantasy.RequestEncodingDeflate, "9"},
+		{fantasy.RequestEncodingBrotli, "0"},
+		{fantasy.RequestEncodingBrotli, "11"},
+		{fantasy.RequestEncodingZstd, "fastest"},
+		{fantasy.RequestEncodingZstd, "default"},
+		{fantasy.RequestEncodingZstd, "better"},
+		{fantasy.RequestEncodingZstd, "best"},
+		{fantasy.RequestEncodingZstd, "BEST"},
+	}
+	for _, tt := range valid {
+		t.Run("accepts "+codecs[tt.encoding].name+" "+tt.level, func(t *testing.T) {
+			t.Parallel()
+			out, ok := levelChoice(t, tt.encoding, tt.level).forWire(body)
+			require.True(t, ok)
+			require.Equal(t, body, decoders[tt.encoding](t, out))
+		})
+	}
+
+	invalid := []struct {
+		encoding fantasy.RequestEncoding
+		level    string
+	}{
+		{fantasy.RequestEncodingGzip, "0"},
+		{fantasy.RequestEncodingGzip, "10"},
+		{fantasy.RequestEncodingGzip, "-1"},
+		{fantasy.RequestEncodingGzip, "fast"},
+		{fantasy.RequestEncodingGzip, "6.5"},
+		{fantasy.RequestEncodingDeflate, "0"},
+		{fantasy.RequestEncodingDeflate, "10"},
+		{fantasy.RequestEncodingBrotli, "12"},
+		{fantasy.RequestEncodingBrotli, "-1"},
+		{fantasy.RequestEncodingBrotli, "best"},
+		{fantasy.RequestEncodingZstd, "19"},
+		{fantasy.RequestEncodingZstd, "1"},
+		{fantasy.RequestEncodingZstd, "fast"},
+		{fantasy.RequestEncodingSnappy, "1"},
+		{fantasy.RequestEncodingSnappy, "fast"},
+	}
+	for _, tt := range invalid {
+		t.Run("rejects "+codecs[tt.encoding].name+" "+tt.level, func(t *testing.T) {
+			t.Parallel()
+			_, err := codecs[tt.encoding].choiceAt(tt.level)
+			require.Error(t, err)
+		})
+	}
+
+	// The level has to reach the encoder, not merely pass validation.
+	t.Run("gzip level is written into the header", func(t *testing.T) {
+		t.Parallel()
+		// RFC 1952 XFL: 4 for the fastest level, 2 for the best, 0 otherwise.
+		for level, xfl := range map[string]byte{"1": 4, "6": 0, "9": 2, "": 0} {
+			out, ok := levelChoice(t, fantasy.RequestEncodingGzip, level).forWire(body)
+			require.True(t, ok)
+			require.Equal(t, xfl, out[8], "level %q", level)
+		}
+	})
+
+	t.Run("deflate level is written into the header", func(t *testing.T) {
+		t.Parallel()
+		// RFC 1950 FLEVEL, the top two bits of the second header byte.
+		for level, flevel := range map[string]byte{"1": 0, "6": 2, "9": 3, "": 2} {
+			out, ok := levelChoice(t, fantasy.RequestEncodingDeflate, level).forWire(body)
+			require.True(t, ok)
+			require.Equal(t, flevel, out[1]>>6, "level %q", level)
+		}
+	})
+
+	for _, tt := range []struct {
+		encoding fantasy.RequestEncoding
+		fastest  string
+		best     string
+	}{
+		{fantasy.RequestEncodingBrotli, "0", "11"},
+		{fantasy.RequestEncodingZstd, "fastest", "best"},
+	} {
+		t.Run(codecs[tt.encoding].name+" level changes the output", func(t *testing.T) {
+			t.Parallel()
+			fastest, ok := levelChoice(t, tt.encoding, tt.fastest).forWire(body)
+			require.True(t, ok)
+			best, ok := levelChoice(t, tt.encoding, tt.best).forWire(body)
+			require.True(t, ok)
+			require.Less(t, len(best), len(fastest))
+		})
+	}
+}
+
+func TestSettingsBuild(t *testing.T) {
+	t.Parallel()
+
+	t.Run("compression that was never enabled builds nothing", func(t *testing.T) {
+		t.Parallel()
+		var settings Settings
+		compressor, err := settings.Build()
+		require.NoError(t, err)
+		require.Nil(t, compressor)
+	})
+
+	t.Run("a level alone does not enable compression", func(t *testing.T) {
+		t.Parallel()
+		var settings Settings
+		settings.SetLevel(fantasy.RequestEncodingGzip, "9")
+		compressor, err := settings.Build()
+		require.NoError(t, err)
+		require.Nil(t, compressor)
+	})
+
+	t.Run("a level is checked even when compression is off", func(t *testing.T) {
+		t.Parallel()
+		var settings Settings
+		settings.SetLevel(fantasy.RequestEncodingGzip, "10")
+		_, err := settings.Build()
+		require.Error(t, err)
+	})
+
+	t.Run("no encodings means gzip", func(t *testing.T) {
+		t.Parallel()
+		compressor := newCompressor(t)
+		require.Len(t, compressor.choices, 1)
+		require.Equal(t, "gzip", compressor.choices[0].name)
+	})
+
+	t.Run("a level is checked for an encoding that is not preferred", func(t *testing.T) {
+		t.Parallel()
+		var settings Settings
+		settings.Enable([]fantasy.RequestEncoding{fantasy.RequestEncodingGzip})
+		settings.SetLevel(fantasy.RequestEncodingBrotli, "12")
+		_, err := settings.Build()
+		require.Error(t, err)
+	})
+
+	t.Run("a level for an unknown encoding is an error", func(t *testing.T) {
+		t.Parallel()
+		var settings Settings
+		settings.Enable(nil)
+		settings.SetLevel(fantasy.RequestEncoding(99), "1")
+		_, err := settings.Build()
+		require.Error(t, err)
+	})
+
+	t.Run("an empty level is an error", func(t *testing.T) {
+		t.Parallel()
+		var settings Settings
+		settings.Enable(nil)
+		settings.SetLevel(fantasy.RequestEncodingGzip, "")
+		_, err := settings.Build()
+		require.Error(t, err)
+	})
+
+	t.Run("the error names the encoding and the level", func(t *testing.T) {
+		t.Parallel()
+		var settings Settings
+		settings.Enable(nil)
+		settings.SetLevel(fantasy.RequestEncodingZstd, "19")
+		_, err := settings.Build()
+
+		var fantasyErr *fantasy.Error
+		require.ErrorAs(t, err, &fantasyErr)
+		require.Equal(t, "invalid argument", fantasyErr.Title)
+		require.Contains(t, fantasyErr.Message, "zstd")
+		require.Contains(t, fantasyErr.Message, "19")
+	})
+
+	t.Run("the last level set for an encoding wins", func(t *testing.T) {
+		t.Parallel()
+		var settings Settings
+		settings.Enable(nil)
+		settings.SetLevel(fantasy.RequestEncodingGzip, "1")
+		settings.SetLevel(fantasy.RequestEncodingGzip, "9")
+		compressor, err := settings.Build()
+		require.NoError(t, err)
+
+		out, ok := compressor.choices[0].forWire([]byte(`{"text":"` + prose(300) + `"}`))
+		require.True(t, ok)
+		require.Equal(t, byte(2), out[8], "gzip level 9 writes XFL 2")
+	})
+
+	t.Run("the order of the options does not matter", func(t *testing.T) {
+		t.Parallel()
+		var settings Settings
+		settings.SetLevel(fantasy.RequestEncodingGzip, "1")
+		settings.Enable(nil)
+		compressor, err := settings.Build()
+		require.NoError(t, err)
+
+		out, ok := compressor.choices[0].forWire([]byte(`{"text":"` + prose(300) + `"}`))
+		require.True(t, ok)
+		require.Equal(t, byte(4), out[8], "gzip level 1 writes XFL 4")
+	})
+
+	t.Run("an encoding without a level keeps its default", func(t *testing.T) {
+		t.Parallel()
+		var settings Settings
+		settings.Enable([]fantasy.RequestEncoding{fantasy.RequestEncodingBrotli, fantasy.RequestEncodingGzip})
+		settings.SetLevel(fantasy.RequestEncodingBrotli, "0")
+		compressor, err := settings.Build()
+		require.NoError(t, err)
+
+		require.Len(t, compressor.choices, 2)
+		out, ok := compressor.choices[1].forWire([]byte(`{"text":"` + prose(300) + `"}`))
+		require.True(t, ok)
+		require.Equal(t, byte(0), out[8], "gzip keeps level 6, which writes XFL 0")
 	})
 }
 
@@ -369,7 +608,7 @@ func TestCompressedBodyCandidate(t *testing.T) {
 func TestWrapDoerKeepsClientBehavior(t *testing.T) {
 	t.Parallel()
 
-	compressor := New([]fantasy.RequestEncoding{fantasy.RequestEncodingGzip})
+	compressor := newCompressor(t, fantasy.RequestEncodingGzip)
 
 	t.Run("no client supplied", func(t *testing.T) {
 		t.Parallel()
