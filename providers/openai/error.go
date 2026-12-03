@@ -41,6 +41,7 @@ func toProviderErr(err error) error {
 		if apiErr.Response != nil {
 			providerErr.ResponseHeaders = toHeaderMap(apiErr.Response.Header)
 			providerErr.ResponseBody = apiErr.DumpResponse(true)
+			providerErr.RequestID = apiErr.Response.Header.Get("x-request-id")
 		}
 		parseContextTooLargeError(message, providerErr)
 
