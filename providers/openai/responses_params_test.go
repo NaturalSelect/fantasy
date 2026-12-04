@@ -54,6 +54,50 @@ func TestPrepareParams_Store(t *testing.T) {
 	}
 }
 
+func TestPrepareParams_StoredContinuationStore(t *testing.T) {
+	t.Parallel()
+
+	lm := testResponsesLM()
+	lm.storedChains = newResponsesStoredChains()
+	prompt := fantasy.Prompt{testTextMessage(fantasy.MessageRoleUser, "hello")}
+
+	tests := []struct {
+		name      string
+		opts      *ResponsesProviderOptions
+		wantStore bool
+	}{
+		{name: "no provider options", opts: nil, wantStore: true},
+		{name: "store default", opts: &ResponsesProviderOptions{}, wantStore: true},
+		{name: "store false", opts: &ResponsesProviderOptions{Store: new(false)}, wantStore: false},
+		{name: "store true", opts: &ResponsesProviderOptions{Store: new(true)}, wantStore: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			params, _, err := lm.prepareParams(testCall(prompt, tt.opts))
+			require.NoError(t, err)
+			require.True(t, params.Store.Valid())
+			require.Equal(t, tt.wantStore, params.Store.Value)
+		})
+	}
+
+	t.Run("previous response id without store option", func(t *testing.T) {
+		t.Parallel()
+
+		params, _, err := lm.prepareParams(testCall(prompt, &ResponsesProviderOptions{PreviousResponseID: new("resp_abc123")}))
+		require.NoError(t, err)
+		require.Equal(t, "resp_abc123", params.PreviousResponseID.Value)
+	})
+
+	t.Run("previous response id with store false", func(t *testing.T) {
+		t.Parallel()
+
+		_, _, err := lm.prepareParams(testCall(prompt, &ResponsesProviderOptions{PreviousResponseID: new("resp_abc123"), Store: new(false)}))
+		require.EqualError(t, err, previousResponseIDStoreError)
+	})
+}
+
 func TestPrepareParams_PreviousResponseID(t *testing.T) {
 	t.Parallel()
 

@@ -25,7 +25,7 @@ func digestInput(input responses.ResponseInputParam) ([]inputItemDigest, error) 
 	return digests, nil
 }
 
-// NOTE: The server caches the finished response per connection, so a follow-up sends only what is new.
+// NOTE: The server keeps the finished response, so a follow-up sends only what is new.
 type responsesChain struct {
 	model        string
 	responseID   string

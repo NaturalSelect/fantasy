@@ -24,25 +24,28 @@ type provider struct {
 	options options
 	// NOTE: Nil unless WithResponsesWebSocket is set.
 	responsesSockets *responsesSocketPool
+	// NOTE: Nil unless WithResponsesStoredContinuation is set.
+	responsesStoredChains *responsesStoredChains
 }
 
 type options struct {
-	baseURL              string
-	apiKey               string
-	organization         string
-	project              string
-	name                 string
-	useResponsesAPI      bool
-	responsesWebSocket   bool
-	responsesAPIFunc     func(modelID string) bool
-	headers              map[string]string
-	userAgent            string
-	client               option.HTTPClient
-	requestCompression   requestcompress.Settings
-	requestCompressor    *requestcompress.Compressor
-	sdkOptions           []option.RequestOption
-	objectMode           fantasy.ObjectMode
-	languageModelOptions []LanguageModelOption
+	baseURL                     string
+	apiKey                      string
+	organization                string
+	project                     string
+	name                        string
+	useResponsesAPI             bool
+	responsesWebSocket          bool
+	responsesStoredContinuation bool
+	responsesAPIFunc            func(modelID string) bool
+	headers                     map[string]string
+	userAgent                   string
+	client                      option.HTTPClient
+	requestCompression          requestcompress.Settings
+	requestCompressor           *requestcompress.Compressor
+	sdkOptions                  []option.RequestOption
+	objectMode                  fantasy.ObjectMode
+	languageModelOptions        []LanguageModelOption
 }
 
 // Option defines a function that configures OpenAI provider options.
@@ -76,9 +79,16 @@ func New(opts ...Option) (fantasy.Provider, error) {
 	// what the server accepted rather than re-learning it.
 	providerOptions.requestCompressor = compressor
 
+	if providerOptions.responsesWebSocket && providerOptions.responsesStoredContinuation {
+		return nil, &fantasy.Error{Title: "invalid argument", Message: "WithResponsesWebSocket and WithResponsesStoredContinuation cannot be combined"}
+	}
+
 	p := &provider{options: providerOptions}
 	if providerOptions.responsesWebSocket {
 		p.responsesSockets = newResponsesSocketPool()
+	}
+	if providerOptions.responsesStoredContinuation {
+		p.responsesStoredChains = newResponsesStoredChains()
 	}
 	return p, nil
 }
@@ -160,6 +170,13 @@ func WithResponsesWebSocket() Option {
 	}
 }
 
+// WithResponsesStoredContinuation stores Responses API calls on the server and sends follow-ups as new input only, which needs a server that honors previous_response_id.
+func WithResponsesStoredContinuation() Option {
+	return func(o *options) {
+		o.responsesStoredContinuation = true
+	}
+}
+
 // WithResponsesAPIFunc sets a custom filter for which models use the Responses API.
 // When set, this function is called instead of the default IsResponsesModel().
 func WithResponsesAPIFunc(fn func(modelID string) bool) Option {
@@ -230,7 +247,7 @@ func (o *provider) LanguageModel(_ context.Context, modelID string) (fantasy.Lan
 		// The responses language model has its own parameter and usage
 		// handling; of the language model options, only the header hook
 		// is shared with the chat completions model.
-		return newResponsesLanguageModel(modelID, o.options.name, client, objectMode, languageModelHeaderFunc(o.options.languageModelOptions), o.responsesSockets), nil
+		return newResponsesLanguageModel(modelID, o.options.name, client, objectMode, languageModelHeaderFunc(o.options.languageModelOptions), o.responsesSockets, o.responsesStoredChains), nil
 	}
 
 	languageModelOptions := append([]LanguageModelOption{}, o.options.languageModelOptions...)

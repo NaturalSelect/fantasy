@@ -163,6 +163,13 @@ func WithResponsesWebSocket() Option {
 	}
 }
 
+// WithResponsesStoredContinuation stores Responses API calls on the server and sends follow-ups as new input only, which needs a server that honors previous_response_id.
+func WithResponsesStoredContinuation() Option {
+	return func(o *options) {
+		o.openaiOptions = append(o.openaiOptions, openai.WithResponsesStoredContinuation())
+	}
+}
+
 // WithResponsesAPIFunc sets a custom filter for which models use the Responses API.
 func WithResponsesAPIFunc(fn func(modelID string) bool) Option {
 	return func(o *options) {

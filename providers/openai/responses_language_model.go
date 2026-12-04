@@ -35,17 +35,20 @@ type responsesLanguageModel struct {
 	headerFunc LanguageModelHeaderFunc
 	// NOTE: Nil unless the provider sends responses over WebSocket.
 	sockets *responsesSocketPool
+	// NOTE: Nil unless the provider continues stored responses over HTTP.
+	storedChains *responsesStoredChains
 }
 
 // newResponsesLanguageModel implements a responses api model.
-func newResponsesLanguageModel(modelID string, provider string, client openai.Client, objectMode fantasy.ObjectMode, headerFunc LanguageModelHeaderFunc, sockets *responsesSocketPool) responsesLanguageModel {
+func newResponsesLanguageModel(modelID string, provider string, client openai.Client, objectMode fantasy.ObjectMode, headerFunc LanguageModelHeaderFunc, sockets *responsesSocketPool, storedChains *responsesStoredChains) responsesLanguageModel {
 	return responsesLanguageModel{
-		modelID:    modelID,
-		provider:   provider,
-		client:     client,
-		objectMode: objectMode,
-		headerFunc: headerFunc,
-		sockets:    sockets,
+		modelID:      modelID,
+		provider:     provider,
+		client:       client,
+		objectMode:   objectMode,
+		headerFunc:   headerFunc,
+		sockets:      sockets,
+		storedChains: storedChains,
 	}
 }
 
@@ -139,23 +142,22 @@ func (o responsesLanguageModel) prepareParams(call fantasy.Call) (*responses.Res
 		}
 	}
 
+	storeEnabled := o.storedChains != nil
 	if openaiOptions != nil && openaiOptions.Store != nil {
-		params.Store = param.NewOpt(*openaiOptions.Store)
-	} else {
-		params.Store = param.NewOpt(false)
+		storeEnabled = *openaiOptions.Store
 	}
+	params.Store = param.NewOpt(storeEnabled)
 
 	if openaiOptions != nil && openaiOptions.PreviousResponseID != nil && *openaiOptions.PreviousResponseID != "" {
 		if err := validatePreviousResponseIDPrompt(call.Prompt); err != nil {
 			return nil, warnings, err
 		}
-		if openaiOptions.Store == nil || !*openaiOptions.Store {
+		if !storeEnabled {
 			return nil, warnings, errors.New(previousResponseIDStoreError)
 		}
 		params.PreviousResponseID = param.NewOpt(*openaiOptions.PreviousResponseID)
 	}
 
-	storeEnabled := openaiOptions != nil && openaiOptions.Store != nil && *openaiOptions.Store
 	input, inputWarnings := toResponsesPrompt(call.Prompt, modelConfig.systemMessageMode, storeEnabled)
 	warnings = append(warnings, inputWarnings...)
 
@@ -754,6 +756,9 @@ func (o responsesLanguageModel) createResponse(ctx context.Context, params *resp
 		defer release()
 		return finalResponse(stream)
 	}
+	if o.storedChains != nil {
+		return o.createStoredResponse(ctx, params, capture, callOptions)
+	}
 	return o.client.Responses.New(ctx, *params, capture.requestOptions(o.headerFunc, callOptions)...)
 }
 
@@ -761,6 +766,9 @@ func (o responsesLanguageModel) createResponse(ctx context.Context, params *resp
 func (o responsesLanguageModel) streamResponse(ctx context.Context, params *responses.ResponseNewParams, capture *responseCapture, handshakeKey string, callOptions []option.RequestOption) (*ssestream.Stream[responses.ResponseStreamEventUnion], func()) {
 	if o.sockets != nil {
 		return o.streamResponseOverSocket(ctx, params, capture, handshakeKey, callOptions)
+	}
+	if o.storedChains != nil {
+		return o.streamStoredResponse(ctx, params, capture, callOptions)
 	}
 	stream := o.client.Responses.NewStreaming(ctx, *params, capture.requestOptions(o.headerFunc, callOptions)...)
 	return stream, func() {}
