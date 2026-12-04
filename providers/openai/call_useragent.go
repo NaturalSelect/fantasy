@@ -1,10 +1,27 @@
 package openai
 
 import (
+	"maps"
+	"slices"
+	"strings"
+
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/internal/httpheaders"
 	"github.com/charmbracelet/openai-go/option"
 )
+
+// NOTE: Per-call User-Agent and headers can only travel in a WebSocket handshake.
+func callHandshakeKey(userAgent string, headers map[string]string) string {
+	var key strings.Builder
+	if ua, ok := httpheaders.CallUserAgent(userAgent); ok {
+		key.WriteString("User-Agent: " + ua + "\n")
+	}
+	callHeaders, _ := httpheaders.CallHeaders(headers)
+	for _, name := range slices.Sorted(maps.Keys(callHeaders)) {
+		key.WriteString(name + ": " + callHeaders[name] + "\n")
+	}
+	return key.String()
+}
 
 // callUARequestOptions returns per-request options that override the
 // client-level User-Agent header when the Call carries agent-level UA

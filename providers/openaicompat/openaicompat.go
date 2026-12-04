@@ -156,6 +156,13 @@ func WithUseResponsesAPI() Option {
 	}
 }
 
+// WithResponsesWebSocket sends Responses API calls over a WebSocket instead of HTTP.
+func WithResponsesWebSocket() Option {
+	return func(o *options) {
+		o.openaiOptions = append(o.openaiOptions, openai.WithResponsesWebSocket())
+	}
+}
+
 // WithResponsesAPIFunc sets a custom filter for which models use the Responses API.
 func WithResponsesAPIFunc(fn func(modelID string) bool) Option {
 	return func(o *options) {

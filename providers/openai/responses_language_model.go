@@ -17,7 +17,9 @@ import (
 	"charm.land/fantasy/object"
 	"charm.land/fantasy/schema"
 	"github.com/charmbracelet/openai-go"
+	"github.com/charmbracelet/openai-go/option"
 	"github.com/charmbracelet/openai-go/packages/param"
+	"github.com/charmbracelet/openai-go/packages/ssestream"
 	"github.com/charmbracelet/openai-go/responses"
 	"github.com/charmbracelet/openai-go/shared"
 	"github.com/google/uuid"
@@ -31,16 +33,19 @@ type responsesLanguageModel struct {
 	client     openai.Client
 	objectMode fantasy.ObjectMode
 	headerFunc LanguageModelHeaderFunc
+	// NOTE: Nil unless the provider sends responses over WebSocket.
+	sockets *responsesSocketPool
 }
 
 // newResponsesLanguageModel implements a responses api model.
-func newResponsesLanguageModel(modelID string, provider string, client openai.Client, objectMode fantasy.ObjectMode, headerFunc LanguageModelHeaderFunc) responsesLanguageModel {
+func newResponsesLanguageModel(modelID string, provider string, client openai.Client, objectMode fantasy.ObjectMode, headerFunc LanguageModelHeaderFunc, sockets *responsesSocketPool) responsesLanguageModel {
 	return responsesLanguageModel{
 		modelID:    modelID,
 		provider:   provider,
 		client:     client,
 		objectMode: objectMode,
 		headerFunc: headerFunc,
+		sockets:    sockets,
 	}
 }
 
@@ -743,6 +748,24 @@ func toResponsesTools(tools []fantasy.Tool, toolChoice *fantasy.ToolChoice, opti
 	return openaiTools, openaiToolChoice, warnings
 }
 
+func (o responsesLanguageModel) createResponse(ctx context.Context, params *responses.ResponseNewParams, capture *responseCapture, handshakeKey string, callOptions []option.RequestOption) (*responses.Response, error) {
+	if o.sockets != nil {
+		stream, release := o.streamResponseOverSocket(ctx, params, capture, handshakeKey, callOptions)
+		defer release()
+		return finalResponse(stream)
+	}
+	return o.client.Responses.New(ctx, *params, capture.requestOptions(o.headerFunc, callOptions)...)
+}
+
+// NOTE: The returned release func must run once the caller stops consuming the stream.
+func (o responsesLanguageModel) streamResponse(ctx context.Context, params *responses.ResponseNewParams, capture *responseCapture, handshakeKey string, callOptions []option.RequestOption) (*ssestream.Stream[responses.ResponseStreamEventUnion], func()) {
+	if o.sockets != nil {
+		return o.streamResponseOverSocket(ctx, params, capture, handshakeKey, callOptions)
+	}
+	stream := o.client.Responses.NewStreaming(ctx, *params, capture.requestOptions(o.headerFunc, callOptions)...)
+	return stream, func() {}
+}
+
 func (o responsesLanguageModel) Generate(ctx context.Context, call fantasy.Call) (*fantasy.Response, error) {
 	capture := responseCapture{}
 	params, warnings, err := o.prepareParams(call)
@@ -750,7 +773,7 @@ func (o responsesLanguageModel) Generate(ctx context.Context, call fantasy.Call)
 		return nil, err
 	}
 
-	response, err := o.client.Responses.New(ctx, *params, capture.requestOptions(o.headerFunc, append(callUARequestOptions(call), callHeadersRequestOptions(call)...))...)
+	response, err := o.createResponse(ctx, params, &capture, callHandshakeKey(call.UserAgent, call.Headers), append(callUARequestOptions(call), callHeadersRequestOptions(call)...))
 	if err != nil {
 		return nil, toProviderErr(err)
 	}
@@ -938,7 +961,7 @@ func (o responsesLanguageModel) Stream(ctx context.Context, call fantasy.Call) (
 		return nil, err
 	}
 
-	stream := o.client.Responses.NewStreaming(ctx, *params, capture.requestOptions(o.headerFunc, append(callUARequestOptions(call), callHeadersRequestOptions(call)...))...)
+	stream, release := o.streamResponse(ctx, params, &capture, callHandshakeKey(call.UserAgent, call.Headers), append(callUARequestOptions(call), callHeadersRequestOptions(call)...))
 
 	finishReason := fantasy.FinishReasonUnknown
 	var usage fantasy.Usage
@@ -954,6 +977,7 @@ func (o responsesLanguageModel) Stream(ctx context.Context, call fantasy.Call) (
 	activeReasoning := make(map[string]*reasoningState)
 
 	return func(yield func(fantasy.StreamPart) bool) {
+		defer release()
 		var receivedAt time.Time
 		emit := yield
 		yield = func(part fantasy.StreamPart) bool {
@@ -1452,7 +1476,7 @@ func (o responsesLanguageModel) generateObjectWithJSONMode(ctx context.Context, 
 
 	// Make request
 	capture := responseCapture{}
-	response, err := o.client.Responses.New(ctx, *params, capture.requestOptions(o.headerFunc, append(objectCallUARequestOptions(call), objectCallHeadersRequestOptions(call)...))...)
+	response, err := o.createResponse(ctx, params, &capture, callHandshakeKey(call.UserAgent, call.Headers), append(objectCallUARequestOptions(call), objectCallHeadersRequestOptions(call)...))
 	if err != nil {
 		return nil, toProviderErr(err)
 	}
@@ -1555,9 +1579,10 @@ func (o responsesLanguageModel) streamObjectWithJSONMode(ctx context.Context, ca
 	}
 
 	capture := responseCapture{}
-	stream := o.client.Responses.NewStreaming(ctx, *params, capture.requestOptions(o.headerFunc, append(objectCallUARequestOptions(call), objectCallHeadersRequestOptions(call)...))...)
+	stream, release := o.streamResponse(ctx, params, &capture, callHandshakeKey(call.UserAgent, call.Headers), append(objectCallUARequestOptions(call), objectCallHeadersRequestOptions(call)...))
 
 	return func(yield func(fantasy.ObjectStreamPart) bool) {
+		defer release()
 		if len(warnings) > 0 {
 			if !yield(fantasy.ObjectStreamPart{
 				Type:     fantasy.ObjectStreamPartTypeObject,

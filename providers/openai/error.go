@@ -53,6 +53,10 @@ func toProviderErr(err error) error {
 		return toProviderErrFromStreamError(streamErr)
 	}
 
+	if handshakeErr, ok := errors.AsType[*responsesHandshakeError](err); ok {
+		return toProviderErrFromHandshake(handshakeErr)
+	}
+
 	// Wrap transient transport failures so `.IsRetryable()` works.
 	return fantasy.WrapTransportError(err)
 }
@@ -61,7 +65,8 @@ func toProviderErr(err error) error {
 // (`{"error": {"code", "message", "type"}}`) that arrives as an in-band
 // SSE event on stream failure.
 type streamErrorEnvelope struct {
-	Error struct {
+	Status int `json:"status"`
+	Error  struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 		Type    string `json:"type"`
@@ -78,10 +83,39 @@ func toProviderErrFromStreamError(streamErr *ssestream.StreamError) *fantasy.Pro
 		Title:          "stream error",
 		Message:        cmp.Or(envelope.Error.Message, streamErr.Message),
 		Cause:          streamErr,
+		StatusCode:     envelope.Status,
 		ResponseBody:   streamErr.Event.Data,
 		ErrorType:      errType,
-		TransientError: fantasy.TransientStreamErrorTypes[errType],
+		TransientError: fantasy.TransientStreamErrorTypes[errType] || envelope.Error.Code == responsesConnectionLimitCode,
 	}
+}
+
+// NOTE: A server that rejects the upgrade answers with an ordinary HTTP error response.
+func toProviderErrFromHandshake(handshakeErr *responsesHandshakeError) error {
+	response := handshakeErr.response
+	if response == nil || response.StatusCode == http.StatusSwitchingProtocols {
+		return fantasy.WrapTransportError(handshakeErr.cause)
+	}
+
+	var body []byte
+	if response.Body != nil {
+		body, _ = io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	}
+	var envelope streamErrorEnvelope
+	_ = json.Unmarshal(body, &envelope) // NOTE: Best-effort, the raw body is the fallback.
+
+	message := cmp.Or(envelope.Error.Message, strings.TrimSpace(string(body)), handshakeErr.Error())
+	providerErr := &fantasy.ProviderError{
+		Title:           cmp.Or(fantasy.ErrorTitleForStatusCode(response.StatusCode), "provider request failed"),
+		Message:         message,
+		Cause:           handshakeErr,
+		StatusCode:      response.StatusCode,
+		ResponseHeaders: toHeaderMap(response.Header),
+		ResponseBody:    body,
+		ErrorType:       cmp.Or(envelope.Error.Type, envelope.Error.Code),
+	}
+	parseContextTooLargeError(message, providerErr)
+	return providerErr
 }
 
 func parseContextTooLargeError(message string, providerErr *fantasy.ProviderError) {

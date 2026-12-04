@@ -22,6 +22,8 @@ const (
 
 type provider struct {
 	options options
+	// NOTE: Nil unless WithResponsesWebSocket is set.
+	responsesSockets *responsesSocketPool
 }
 
 type options struct {
@@ -31,6 +33,7 @@ type options struct {
 	project              string
 	name                 string
 	useResponsesAPI      bool
+	responsesWebSocket   bool
 	responsesAPIFunc     func(modelID string) bool
 	headers              map[string]string
 	userAgent            string
@@ -73,7 +76,11 @@ func New(opts ...Option) (fantasy.Provider, error) {
 	// what the server accepted rather than re-learning it.
 	providerOptions.requestCompressor = compressor
 
-	return &provider{options: providerOptions}, nil
+	p := &provider{options: providerOptions}
+	if providerOptions.responsesWebSocket {
+		p.responsesSockets = newResponsesSocketPool()
+	}
+	return p, nil
 }
 
 // WithBaseURL sets the base URL for the OpenAI provider.
@@ -143,6 +150,13 @@ func WithLanguageModelOptions(opts ...LanguageModelOption) Option {
 func WithUseResponsesAPI() Option {
 	return func(o *options) {
 		o.useResponsesAPI = true
+	}
+}
+
+// WithResponsesWebSocket sends Responses API calls over a WebSocket and never falls back to HTTP.
+func WithResponsesWebSocket() Option {
+	return func(o *options) {
+		o.responsesWebSocket = true
 	}
 }
 
@@ -216,7 +230,7 @@ func (o *provider) LanguageModel(_ context.Context, modelID string) (fantasy.Lan
 		// The responses language model has its own parameter and usage
 		// handling; of the language model options, only the header hook
 		// is shared with the chat completions model.
-		return newResponsesLanguageModel(modelID, o.options.name, client, objectMode, languageModelHeaderFunc(o.options.languageModelOptions)), nil
+		return newResponsesLanguageModel(modelID, o.options.name, client, objectMode, languageModelHeaderFunc(o.options.languageModelOptions), o.responsesSockets), nil
 	}
 
 	languageModelOptions := append([]LanguageModelOption{}, o.options.languageModelOptions...)
