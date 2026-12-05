@@ -101,6 +101,53 @@ func TestAPIKeyHeaderFromEnvironment(t *testing.T) {
 		assert.Equal(t, []string{"Bearer env-token"}, captured.Values("Authorization"))
 	})
 
+	t.Run("headers that are not credentials leave the key alone", func(t *testing.T) {
+		t.Setenv("ANTHROPIC_API_KEY", "env-key")
+
+		hs := newHeaderServer(t)
+		captured := sentHeaders(t, hs, WithBaseURL(hs.server.URL), WithHeaders(map[string]string{"X-Team": "core"}))
+
+		assert.Equal(t, "env-key", captured.Get("X-Api-Key"))
+		assert.Equal(t, []string{"Bearer env-key"}, captured.Values("Authorization"))
+	})
+
+	// NOTE: A credential the caller put in a header belongs to its service, so the environment key must not travel beside it.
+	for name, own := range map[string]struct{ header, value string }{
+		"an Authorization header": {"Authorization", "Bearer other-key"},
+		"an X-Api-Key header":     {"x-api-key", "other-key"},
+	} {
+		t.Run("the environment key stays home with "+name, func(t *testing.T) {
+			t.Setenv("ANTHROPIC_API_KEY", "env-key")
+			t.Setenv("ANTHROPIC_AUTH_TOKEN", "env-token")
+
+			hs := newHeaderServer(t)
+			captured := sentHeaders(t, hs, WithBaseURL(hs.server.URL), WithHeaders(map[string]string{own.header: own.value}))
+
+			assert.Equal(t, []string{own.value}, captured.Values(own.header))
+			for header, values := range captured {
+				for _, value := range values {
+					assert.NotContains(t, value, "env-", "%s leaked the environment credential", header)
+				}
+			}
+		})
+	}
+
+	// NOTE: Only the environment credential is held back, so an explicit key keeps the rest of the SDK's environment settings.
+	t.Run("an explicit key with an auth header keeps the other environment settings", func(t *testing.T) {
+		t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Env-Team: core")
+
+		hs := newHeaderServer(t)
+		captured := sentHeaders(
+			t, hs,
+			WithAPIKey("explicit-key"),
+			WithBaseURL(hs.server.URL),
+			WithHeaders(map[string]string{"Authorization": "Bearer other-key"}),
+		)
+
+		assert.Equal(t, "explicit-key", captured.Get("X-Api-Key"))
+		assert.Equal(t, "core", captured.Get("X-Env-Team"))
+	})
+
 	// NOTE: The SDK ignores ANTHROPIC_API_KEY on these platforms, so it must not leave the machine in a header.
 	for name, platform := range map[string][]Option{
 		"Vertex":  {WithVertex("project", "us-east5"), WithSkipAuth(true)},

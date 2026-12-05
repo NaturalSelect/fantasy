@@ -145,8 +145,23 @@ func (o options) headerAPIKey() string {
 		return ""
 	case o.apiKey != "" || o.usesVertex():
 		return o.apiKey
+	case o.usesCallerAuthHeaders():
+		return ""
 	}
 	return os.Getenv("ANTHROPIC_API_KEY")
+}
+
+// NOTE: An auth header the caller set carries a credential for their own service, so the environment key must not travel beside it.
+func (o options) usesCallerAuthHeaders() bool {
+	if o.apiKey != "" {
+		return false
+	}
+	for name := range o.headers {
+		if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "X-Api-Key") {
+			return true
+		}
+	}
+	return false
 }
 
 // NOTE: Bedrock and Vertex stay on an older Messages API version, which goes into the body.
@@ -309,6 +324,9 @@ func (a *provider) LanguageModel(ctx context.Context, modelID string) (fantasy.L
 			option.WithAPIKey(apiKey),
 			option.WithHeader("X-Api-Key", apiKey),
 		)
+	}
+	if a.options.usesCallerAuthHeaders() {
+		clientOptions = append(clientOptions, option.WithoutEnvironmentDefaults())
 	}
 	if !a.options.useBedrock && a.options.baseURL != "" {
 		clientOptions = append(clientOptions, option.WithBaseURL(a.options.baseURL))
