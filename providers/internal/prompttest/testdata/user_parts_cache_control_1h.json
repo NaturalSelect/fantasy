@@ -1,0 +1,84 @@
+{
+  "openai,openaicompat": {
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "cached text",
+            "type": "text"
+          },
+          {
+            "image_url": {
+              "url": "data:image/png;base64,iVBORw=="
+            },
+            "type": "image_url"
+          },
+          {
+            "file": {
+              "file_data": "data:application/pdf;base64,JVBERi0xLjQ=",
+              "filename": "doc.pdf"
+            },
+            "type": "file"
+          },
+          {
+            "file": {
+              "file_id": "file-abc123"
+            },
+            "type": "file"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "warnings": []
+  },
+  "openrouter,vercel": {
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "cached text",
+            "type": "text",
+            "cache_control": {
+              "type": "ephemeral",
+              "ttl": "1h"
+            }
+          },
+          {
+            "image_url": {
+              "url": "data:image/png;base64,iVBORw=="
+            },
+            "type": "image_url",
+            "cache_control": {
+              "type": "ephemeral",
+              "ttl": "1h"
+            }
+          },
+          {
+            "file": {
+              "file_data": "data:application/pdf;base64,JVBERi0xLjQ=",
+              "filename": "doc.pdf"
+            },
+            "type": "file",
+            "cache_control": {
+              "type": "ephemeral",
+              "ttl": "1h"
+            }
+          },
+          {
+            "file": {
+              "file_id": "file-abc123"
+            },
+            "type": "file",
+            "cache_control": {
+              "type": "ephemeral",
+              "ttl": "1h"
+            }
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "warnings": []
+  }
+}

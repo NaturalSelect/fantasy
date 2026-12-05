@@ -122,6 +122,23 @@ func computerUseBetaFlag(version ComputerUseToolVersion) (string, error) {
 	}
 }
 
+// computerUseCacheControl reads the breakpoint of a computer use tool, which is a CacheControl or its JSON form after a round trip.
+func computerUseCacheControl(args map[string]any) (*CacheControl, error) {
+	arg, ok := args["cache_control"]
+	if !ok {
+		return nil, nil
+	}
+	data, err := json.Marshal(arg)
+	if err != nil {
+		return nil, fmt.Errorf("computer use tool has invalid cache_control: %w", err)
+	}
+	var cacheControl CacheControl
+	if err := json.Unmarshal(data, &cacheControl); err != nil {
+		return nil, fmt.Errorf("computer use tool has invalid cache_control: %w", err)
+	}
+	return &cacheControl, nil
+}
+
 // computerUseToolJSON builds the JSON representation of a computer
 // use tool from a ProviderDefinedTool's Args, using the beta SDK
 // types for serialization.
@@ -139,6 +156,10 @@ func computerUseToolJSON(pdt fantasy.ProviderDefinedTool) (json.RawMessage, erro
 				" (height ok=%t, width ok=%t)", hOK, wOK,
 		)
 	}
+	cacheControl, err := computerUseCacheControl(pdt.Args)
+	if err != nil {
+		return nil, err
+	}
 
 	switch version {
 	case ComputerUse20250124:
@@ -150,8 +171,8 @@ func computerUseToolJSON(pdt fantasy.ProviderDefinedTool) (json.RawMessage, erro
 			}
 			tool.OfComputerUseTool20250124.DisplayNumber = param.NewOpt(dn)
 		}
-		if _, ok := pdt.Args["cache_control"]; ok {
-			tool.OfComputerUseTool20250124.CacheControl = anthropicsdk.NewBetaCacheControlEphemeralParam()
+		if cacheControl != nil {
+			tool.OfComputerUseTool20250124.CacheControl = cacheControl.betaCacheControl()
 		}
 		return json.Marshal(tool)
 	case ComputerUse20251124:
@@ -168,8 +189,8 @@ func computerUseToolJSON(pdt fantasy.ProviderDefinedTool) (json.RawMessage, erro
 				tool.OfComputerUseTool20251124.EnableZoom = param.NewOpt(b)
 			}
 		}
-		if _, ok := pdt.Args["cache_control"]; ok {
-			tool.OfComputerUseTool20251124.CacheControl = anthropicsdk.NewBetaCacheControlEphemeralParam()
+		if cacheControl != nil {
+			tool.OfComputerUseTool20251124.CacheControl = cacheControl.betaCacheControl()
 		}
 		return json.Marshal(tool)
 	default:

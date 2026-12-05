@@ -11,9 +11,13 @@ import (
 // chat-completions converter by Golden.
 
 func cacheControl() fantasy.ProviderOptions {
+	return cacheControlTTL("")
+}
+
+func cacheControlTTL(ttl anthropic.CacheTTL) fantasy.ProviderOptions {
 	return fantasy.ProviderOptions{
 		anthropic.Name: &anthropic.ProviderCacheControlOptions{
-			CacheControl: anthropic.CacheControl{Type: "ephemeral"},
+			CacheControl: anthropic.CacheControl{Type: "ephemeral", TTL: ttl},
 		},
 	}
 }
@@ -102,6 +106,22 @@ func Cases() []Case {
 			Prompt: fantasy.Prompt{
 				{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
 					fantasy.FilePart{Filename: "a.mp4", MediaType: "video/mp4", Data: []byte{1, 2, 3}},
+				}},
+			},
+		},
+		{
+			Name:  "system_cache_control_1h",
+			Model: "anthropic/claude-sonnet-4",
+			Prompt: fantasy.Prompt{
+				{
+					Role:            fantasy.MessageRoleSystem,
+					ProviderOptions: cacheControlTTL(anthropic.CacheTTL1h),
+					Content: []fantasy.MessagePart{
+						fantasy.TextPart{Text: "cached system prompt"},
+					},
+				},
+				{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
+					fantasy.TextPart{Text: "hello"},
 				}},
 			},
 		},
@@ -362,6 +382,90 @@ func Cases() []Case {
 						fantasy.ToolResultPart{ToolCallID: "c1", Output: fantasy.ToolResultOutputContentText{Text: "cached result"}},
 					},
 				},
+			},
+		},
+		{
+			Name:  "tool_result_cache_control_1h",
+			Model: "anthropic/claude-sonnet-4",
+			Prompt: fantasy.Prompt{
+				{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{
+					fantasy.ToolCallPart{ToolCallID: "c1", ToolName: "view", Input: "{}"},
+				}},
+				{
+					Role:            fantasy.MessageRoleTool,
+					ProviderOptions: cacheControlTTL(anthropic.CacheTTL1h),
+					Content: []fantasy.MessagePart{
+						fantasy.ToolResultPart{ToolCallID: "c1", Output: fantasy.ToolResultOutputContentText{Text: "cached result"}},
+					},
+				},
+			},
+		},
+		{
+			Name:  "user_cache_control_1h",
+			Model: "anthropic/claude-sonnet-4",
+			Prompt: fantasy.Prompt{
+				{
+					Role:            fantasy.MessageRoleUser,
+					ProviderOptions: cacheControlTTL(anthropic.CacheTTL1h),
+					Content: []fantasy.MessagePart{
+						fantasy.TextPart{Text: "cached user turn"},
+					},
+				},
+			},
+		},
+		{
+			// Each part carries its own breakpoint, so a converter that
+			// drops the TTL on one part type shows up as a changed line.
+			Name:  "user_parts_cache_control_1h",
+			Model: "anthropic/claude-sonnet-4",
+			Prompt: fantasy.Prompt{
+				{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
+					fantasy.TextPart{Text: "cached text", ProviderOptions: cacheControlTTL(anthropic.CacheTTL1h)},
+					fantasy.FilePart{Filename: "a.png", MediaType: "image/png", Data: png(), ProviderOptions: cacheControlTTL(anthropic.CacheTTL1h)},
+					fantasy.FilePart{Filename: "doc.pdf", MediaType: "application/pdf", Data: []byte("%PDF-1.4"), ProviderOptions: cacheControlTTL(anthropic.CacheTTL1h)},
+					fantasy.FilePart{MediaType: "application/pdf", Data: []byte("file-abc123"), ProviderOptions: cacheControlTTL(anthropic.CacheTTL1h)},
+				}},
+			},
+		},
+		{
+			Name:  "user_audio_cache_control_1h",
+			Model: "gpt-4o-audio-preview",
+			Prompt: fantasy.Prompt{
+				{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
+					fantasy.FilePart{Filename: "a.wav", MediaType: "audio/wav", Data: []byte{1, 2, 3}, ProviderOptions: cacheControlTTL(anthropic.CacheTTL1h)},
+					fantasy.FilePart{Filename: "a.mp3", MediaType: "audio/mpeg", Data: []byte{4, 5, 6}, ProviderOptions: cacheControlTTL(anthropic.CacheTTL1h)},
+				}},
+			},
+		},
+		{
+			Name:  "assistant_cache_control_1h",
+			Model: "anthropic/claude-sonnet-4",
+			Prompt: fantasy.Prompt{
+				{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
+					fantasy.TextPart{Text: "hi"},
+				}},
+				{
+					Role:            fantasy.MessageRoleAssistant,
+					ProviderOptions: cacheControlTTL(anthropic.CacheTTL1h),
+					Content: []fantasy.MessagePart{
+						fantasy.TextPart{Text: "cached assistant turn"},
+					},
+				},
+			},
+		},
+		{
+			Name:  "assistant_tool_call_cache_control_1h",
+			Model: "anthropic/claude-sonnet-4",
+			Prompt: fantasy.Prompt{
+				{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
+					fantasy.TextPart{Text: "look"},
+				}},
+				{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{
+					fantasy.ToolCallPart{ToolCallID: "c1", ToolName: "view", Input: "{}", ProviderOptions: cacheControlTTL(anthropic.CacheTTL1h)},
+				}},
+				{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{
+					fantasy.ToolResultPart{ToolCallID: "c1", Output: fantasy.ToolResultOutputContentText{Text: "body"}},
+				}},
 			},
 		},
 	}

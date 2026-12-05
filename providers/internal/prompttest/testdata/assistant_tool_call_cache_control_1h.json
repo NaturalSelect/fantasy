@@ -1,0 +1,60 @@
+{
+  "openai,openaicompat": {
+    "messages": [
+      {
+        "content": "look",
+        "role": "user"
+      },
+      {
+        "tool_calls": [
+          {
+            "id": "c1",
+            "function": {
+              "arguments": "{}",
+              "name": "view"
+            },
+            "type": "function"
+          }
+        ],
+        "role": "assistant"
+      },
+      {
+        "content": "body",
+        "tool_call_id": "c1",
+        "role": "tool"
+      }
+    ],
+    "warnings": []
+  },
+  "openrouter,vercel": {
+    "messages": [
+      {
+        "content": "look",
+        "role": "user"
+      },
+      {
+        "tool_calls": [
+          {
+            "id": "c1",
+            "function": {
+              "arguments": "{}",
+              "name": "view"
+            },
+            "type": "function",
+            "cache_control": {
+              "type": "ephemeral",
+              "ttl": "1h"
+            }
+          }
+        ],
+        "role": "assistant"
+      },
+      {
+        "content": "body",
+        "tool_call_id": "c1",
+        "role": "tool"
+      }
+    ],
+    "warnings": []
+  }
+}

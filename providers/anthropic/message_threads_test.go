@@ -206,6 +206,26 @@ func TestMessageThreadsContinueAfterBreakpointsMove(t *testing.T) {
 	require.Contains(t, string(sent), `"cache_control"`, "the breakpoint on the new message is still sent")
 }
 
+func TestMessageThreadsContinueWhenMessageTTLChanges(t *testing.T) {
+	t.Parallel()
+
+	threads := newMessageThreads()
+	longLived := anthropic.NewBetaCacheControlEphemeralParam()
+	longLived.TTL = anthropic.BetaCacheControlEphemeralTTLTTL1h
+	first := threadRequest("be brief", threadUser("weather?"))
+	first.params.Messages[0].OfUser.Content[0].OfText.CacheControl = longLived
+	requireSingleRequest(t, completeThreadCall(t, threads, first, toolUseReply("msg_1", "toolu_1")), "create")
+
+	// NOTE: The caller drops the old breakpoint and puts a one hour one on the newest message.
+	next := threadRequest("be brief", threadUser("weather?"), threadAssistant("", "toolu_1"), threadToolResult("toolu_1"))
+	next.params.Messages[2].OfUser.Content[0].OfToolResult.CacheControl = longLived
+	second := requireSingleRequest(t, completeThreadCall(t, threads, next, threadReply("msg_2", anthropic.BetaStopReasonEndTurn, "sunny")), "continue")
+
+	sent, err := json.Marshal(second.params.Messages)
+	require.NoError(t, err)
+	require.Contains(t, string(sent), `"cache_control":{"ttl":"1h","type":"ephemeral"}`)
+}
+
 func TestMessageThreadsContinueWhenBetasAreReordered(t *testing.T) {
 	t.Parallel()
 
@@ -279,6 +299,13 @@ func TestMessageThreadsSendInFullWhenHistoryChanged(t *testing.T) {
 			name:   "system breakpoint dropped",
 			setup:  func(r *messagesRequest) { r.params.System[0].CacheControl = mark },
 			change: func(r *messagesRequest) { r.params.System[0].CacheControl = anthropic.BetaCacheControlEphemeralParam{} },
+		},
+		{
+			name:  "system breakpoint TTL changed",
+			setup: func(r *messagesRequest) { r.params.System[0].CacheControl = mark },
+			change: func(r *messagesRequest) {
+				r.params.System[0].CacheControl.TTL = anthropic.BetaCacheControlEphemeralTTLTTL1h
+			},
 		},
 		{
 			name:   "tools breakpoint dropped",

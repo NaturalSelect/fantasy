@@ -201,9 +201,21 @@ func (m *WebSearchResultMetadata) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// CacheTTL is how long a prompt cache entry lives.
+type CacheTTL string
+
+const (
+	// CacheTTL5m keeps a cache entry for five minutes, the API default.
+	CacheTTL5m CacheTTL = "5m"
+	// CacheTTL1h keeps a cache entry for one hour.
+	CacheTTL1h CacheTTL = "1h"
+)
+
 // CacheControl represents cache control settings for the Anthropic provider.
 type CacheControl struct {
 	Type string `json:"type"`
+	// TTL defaults to the API's five minutes when empty, and a one hour breakpoint must precede five minute ones in the order tools, system, messages, which is not checked here.
+	TTL CacheTTL `json:"ttl,omitempty"`
 }
 
 // CacheType returns the configured cache type, or the empty string when no
@@ -215,17 +227,23 @@ func (c *CacheControl) CacheType() string {
 	return c.Type
 }
 
-// ToolResultCacheType returns the prompt-cache hint for content part i of a
-// tool message, falling back to the message's own options on the last part.
-func ToolResultCacheType(msg fantasy.Message, i int) string {
+// ToolResultCacheControl returns the prompt-cache breakpoint for content part i
+// of a tool message, falling back to the message's own options on the last
+// part, or nil when there is none.
+//
+// NOTE: It returns an untyped nil, because a nil *CacheControl inside the interface would be sent as null.
+func ToolResultCacheControl(msg fantasy.Message, i int) any {
 	if i < 0 || i >= len(msg.Content) {
-		return ""
+		return nil
 	}
 	cacheControl := GetCacheControl(msg.Content[i].Options())
 	if cacheControl == nil && i == len(msg.Content)-1 {
 		cacheControl = GetCacheControl(msg.ProviderOptions)
 	}
-	return cacheControl.CacheType()
+	if cacheControl.CacheType() == "" {
+		return nil
+	}
+	return *cacheControl
 }
 
 // NewProviderOptions creates new provider options for the Anthropic provider.

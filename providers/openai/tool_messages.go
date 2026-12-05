@@ -9,11 +9,11 @@ import (
 	"charm.land/fantasy"
 )
 
-// ToolCacheTypeFunc returns the prompt-cache hint to attach to the tool result
-// at index i of msg, or "" for none. Providers without prompt caching pass nil.
+// ToolCacheControlFunc returns the prompt-cache breakpoint to attach to the tool result
+// at index i of msg, or nil for none. Providers without prompt caching pass nil.
 //
-// See anthropic.ToolResultCacheType for the Anthropic-style implementation.
-type ToolCacheTypeFunc func(msg fantasy.Message, i int) string
+// See anthropic.ToolResultCacheControl for the Anthropic-style implementation.
+type ToolCacheControlFunc func(msg fantasy.Message, i int) any
 
 // ToolMessages converts a tool-role prompt message into the chat-completions
 // messages answering the assistant's tool_calls.
@@ -21,7 +21,7 @@ type ToolCacheTypeFunc func(msg fantasy.Message, i int) string
 // Media results come back in deferred rather than messages: they convert to a
 // user message, which cannot sit inside the run of tool messages. Hand them to
 // a ToolRunBuffer.
-func ToolMessages(msg fantasy.Message, cacheType ToolCacheTypeFunc) (messages, deferred []openai.ChatCompletionMessageParamUnion, warnings []fantasy.CallWarning) {
+func ToolMessages(msg fantasy.Message, cacheControl ToolCacheControlFunc) (messages, deferred []openai.ChatCompletionMessageParamUnion, warnings []fantasy.CallWarning) {
 	warn := func(format string, args ...any) {
 		warnings = append(warnings, fantasy.CallWarning{
 			Type:    fantasy.CallWarningTypeOther,
@@ -40,9 +40,9 @@ func ToolMessages(msg fantasy.Message, cacheType ToolCacheTypeFunc) (messages, d
 			continue
 		}
 
-		var hint string
-		if cacheType != nil {
-			hint = cacheType(msg, i)
+		var breakpoint any
+		if cacheControl != nil {
+			breakpoint = cacheControl(msg, i)
 		}
 
 		switch part.Output.GetType() {
@@ -52,14 +52,14 @@ func ToolMessages(msg fantasy.Message, cacheType ToolCacheTypeFunc) (messages, d
 				warn("tool result output does not have the right type")
 				continue
 			}
-			messages = append(messages, textToolMessage(output.Text, part.ToolCallID, hint))
+			messages = append(messages, textToolMessage(output.Text, part.ToolCallID, breakpoint))
 		case fantasy.ToolResultContentTypeError:
 			output, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentError](part.Output)
 			if !ok {
 				warn("tool result output does not have the right type")
 				continue
 			}
-			messages = append(messages, textToolMessage(output.Error.Error(), part.ToolCallID, hint))
+			messages = append(messages, textToolMessage(output.Error.Error(), part.ToolCallID, breakpoint))
 		case fantasy.ToolResultContentTypeMedia:
 			output, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentMedia](part.Output)
 			if !ok {
@@ -67,7 +67,7 @@ func ToolMessages(msg fantasy.Message, cacheType ToolCacheTypeFunc) (messages, d
 				continue
 			}
 			tool, media, mediaWarnings := ToolResultMediaMessages(output, part.ToolCallID)
-			tagToolCacheControl(tool.OfTool, hint)
+			tagToolCacheControl(tool.OfTool, breakpoint)
 			messages = append(messages, tool)
 			deferred = append(deferred, media...)
 			warnings = append(warnings, mediaWarnings...)
@@ -81,10 +81,10 @@ func ToolMessages(msg fantasy.Message, cacheType ToolCacheTypeFunc) (messages, d
 }
 
 // textToolMessage builds a tool message, tagged for prompt caching when the
-// provider asked for a hint.
-func textToolMessage(text, toolCallID, cacheType string) openai.ChatCompletionMessageParamUnion {
+// provider asked for a breakpoint.
+func textToolMessage(text, toolCallID string, cacheControl any) openai.ChatCompletionMessageParamUnion {
 	msg := openai.ToolMessage(text, toolCallID)
-	tagToolCacheControl(msg.OfTool, cacheType)
+	tagToolCacheControl(msg.OfTool, cacheControl)
 	return msg
 }
 
@@ -93,12 +93,12 @@ func textToolMessage(text, toolCallID, cacheType string) openai.ChatCompletionMe
 // It takes the tool param rather than the message union that wraps it: the
 // union is not the value that gets marshalled, so setting the extra field
 // there compiles and silently drops the hint.
-func tagToolCacheControl(msg *openai.ChatCompletionToolMessageParam, cacheType string) {
-	if msg == nil || cacheType == "" {
+func tagToolCacheControl(msg *openai.ChatCompletionToolMessageParam, cacheControl any) {
+	if msg == nil || cacheControl == nil {
 		return
 	}
 	msg.SetExtraFields(map[string]any{
-		"cache_control": map[string]string{"type": cacheType},
+		"cache_control": cacheControl,
 	})
 }
 

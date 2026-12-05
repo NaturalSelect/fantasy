@@ -1,0 +1,32 @@
+{
+  "openai,openaicompat": {
+    "messages": [
+      {
+        "content": "hi",
+        "role": "user"
+      },
+      {
+        "content": "cached assistant turn",
+        "role": "assistant"
+      }
+    ],
+    "warnings": []
+  },
+  "openrouter,vercel": {
+    "messages": [
+      {
+        "content": "hi",
+        "role": "user"
+      },
+      {
+        "content": "cached assistant turn",
+        "role": "assistant",
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ],
+    "warnings": []
+  }
+}

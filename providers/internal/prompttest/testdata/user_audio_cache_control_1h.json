@@ -1,0 +1,58 @@
+{
+  "openai,openaicompat": {
+    "messages": [
+      {
+        "content": [
+          {
+            "input_audio": {
+              "data": "AQID",
+              "format": "wav"
+            },
+            "type": "input_audio"
+          },
+          {
+            "input_audio": {
+              "data": "BAUG",
+              "format": "mp3"
+            },
+            "type": "input_audio"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "warnings": []
+  },
+  "openrouter,vercel": {
+    "messages": [
+      {
+        "content": [
+          {
+            "input_audio": {
+              "data": "AQID",
+              "format": "wav"
+            },
+            "type": "input_audio",
+            "cache_control": {
+              "type": "ephemeral",
+              "ttl": "1h"
+            }
+          },
+          {
+            "input_audio": {
+              "data": "BAUG",
+              "format": "mp3"
+            },
+            "type": "input_audio",
+            "cache_control": {
+              "type": "ephemeral",
+              "ttl": "1h"
+            }
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "warnings": []
+  }
+}

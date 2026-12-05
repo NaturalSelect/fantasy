@@ -627,9 +627,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 			anthropicCache := anthropic.GetCacheControl(msg.ProviderOptions)
 			if anthropicCache != nil {
 				systemMsg.OfSystem.SetExtraFields(map[string]any{
-					"cache_control": map[string]string{
-						"type": anthropicCache.Type,
-					},
+					"cache_control": *anthropicCache,
 				})
 			}
 			messages = append(messages, systemMsg)
@@ -648,9 +646,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 				anthropicCache := anthropic.GetCacheControl(msg.ProviderOptions)
 				if anthropicCache != nil {
 					userMsg.OfUser.SetExtraFields(map[string]any{
-						"cache_control": map[string]string{
-							"type": anthropicCache.Type,
-						},
+						"cache_control": *anthropicCache,
 					})
 				}
 				messages = append(messages, userMsg)
@@ -681,9 +677,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 					}
 					if cacheControl != nil {
 						part.OfText.SetExtraFields(map[string]any{
-							"cache_control": map[string]string{
-								"type": cacheControl.Type,
-							},
+							"cache_control": *cacheControl,
 						})
 					}
 					content = append(content, part)
@@ -709,9 +703,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 						imageBlock := openaisdk.ChatCompletionContentPartImageParam{ImageURL: imageURL}
 						if cacheControl != nil {
 							imageBlock.SetExtraFields(map[string]any{
-								"cache_control": map[string]string{
-									"type": cacheControl.Type,
-								},
+								"cache_control": *cacheControl,
 							})
 						}
 						content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfImageURL: &imageBlock})
@@ -726,9 +718,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 						}
 						if cacheControl != nil {
 							audioBlock.SetExtraFields(map[string]any{
-								"cache_control": map[string]string{
-									"type": cacheControl.Type,
-								},
+								"cache_control": *cacheControl,
 							})
 						}
 						content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfInputAudio: &audioBlock})
@@ -743,9 +733,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 						}
 						if cacheControl != nil {
 							audioBlock.SetExtraFields(map[string]any{
-								"cache_control": map[string]string{
-									"type": cacheControl.Type,
-								},
+								"cache_control": *cacheControl,
 							})
 						}
 						content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfInputAudio: &audioBlock})
@@ -760,9 +748,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 							}
 							if cacheControl != nil {
 								fileBlock.SetExtraFields(map[string]any{
-									"cache_control": map[string]string{
-										"type": cacheControl.Type,
-									},
+									"cache_control": *cacheControl,
 								})
 							}
 							content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfFile: &fileBlock})
@@ -781,9 +767,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 							}
 							if cacheControl != nil {
 								fileBlock.SetExtraFields(map[string]any{
-									"cache_control": map[string]string{
-										"type": cacheControl.Type,
-									},
+									"cache_control": *cacheControl,
 								})
 							}
 							content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfFile: &fileBlock})
@@ -820,9 +804,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 				anthropicCache := anthropic.GetCacheControl(msg.ProviderOptions)
 				if anthropicCache != nil {
 					assistantMsg.OfAssistant.SetExtraFields(map[string]any{
-						"cache_control": map[string]string{
-							"type": anthropicCache.Type,
-						},
+						"cache_control": *anthropicCache,
 					})
 				}
 				messages = append(messages, assistantMsg)
@@ -856,9 +838,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 					}
 					if cacheControl != nil {
 						assistantMsg.Content.SetExtraFields(map[string]any{
-							"cache_control": map[string]string{
-								"type": cacheControl.Type,
-							},
+							"cache_control": *cacheControl,
 						})
 					}
 				case fantasy.ContentTypeReasoning:
@@ -884,9 +864,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 							}
 							if cacheControl != nil {
 								assistantMsg.Content.SetExtraFields(map[string]any{
-									"cache_control": map[string]string{
-										"type": cacheControl.Type,
-									},
+									"cache_control": *cacheControl,
 								})
 							}
 							continue
@@ -1006,9 +984,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 					}
 					if cacheControl != nil {
 						tc.OfFunction.SetExtraFields(map[string]any{
-							"cache_control": map[string]string{
-								"type": cacheControl.Type,
-							},
+							"cache_control": *cacheControl,
 						})
 					}
 					assistantMsg.ToolCalls = append(assistantMsg.ToolCalls, tc)
@@ -1026,7 +1002,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 			})
 
 		case fantasy.MessageRoleTool:
-			toolMessages, deferred, toolWarnings := openaipkg.ToolMessages(msg, anthropic.ToolResultCacheType)
+			toolMessages, deferred, toolWarnings := openaipkg.ToolMessages(msg, anthropic.ToolResultCacheControl)
 			messages = append(messages, toolMessages...)
 			media.Defer(deferred...)
 			warnings = append(warnings, toolWarnings...)
