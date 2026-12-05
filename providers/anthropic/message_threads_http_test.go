@@ -230,7 +230,12 @@ var threadCallers = []threadCaller{
 
 func (c threadCaller) mustCall(t *testing.T, model fantasy.LanguageModel, prompt fantasy.Prompt, tools ...fantasy.Tool) string {
 	t.Helper()
-	text, err := c.call(model, fantasy.Call{Prompt: prompt, Tools: tools})
+	return c.mustCallWith(t, model, fantasy.Call{Prompt: prompt, Tools: tools})
+}
+
+func (c threadCaller) mustCallWith(t *testing.T, model fantasy.LanguageModel, call fantasy.Call) string {
+	t.Helper()
+	text, err := c.call(model, call)
 	require.NoError(t, err)
 	return text
 }
@@ -435,6 +440,103 @@ func TestMessageThreadsSendBreakpointsOfNewMessagesOnly(t *testing.T) {
 			require.Len(t, messages, 1)
 			blocks := threadSentBlocks(t, messages[0])
 			require.Equal(t, map[string]any{"type": "ephemeral"}, blocks[len(blocks)-1]["cache_control"])
+		})
+	}
+}
+
+func TestMessageThreadsSendInFullWhenSystemBreakpointIsDropped(t *testing.T) {
+	t.Parallel()
+
+	for _, caller := range threadCallers {
+		t.Run(caller.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := newFakeThreadServer(t, numberedThreadReply("Hi"))
+			model := newThreadModel(t, server.server.URL)
+			first := fantasy.Prompt{threadCached(threadSystemMessage("Be brief.")), threadUserMessage("Hello")}
+			// NOTE: The thread keeps the breakpoint it was created with, so a continue would still count it.
+			second := fantasy.Prompt{threadSystemMessage("Be brief."), threadUserMessage("Hello"), threadAssistantMessage("Hi"), threadUserMessage("more")}
+
+			caller.mustCall(t, model, first)
+			caller.mustCall(t, model, second)
+
+			requests := server.recorded()
+			require.Len(t, requests, 2)
+			requireThreadCreate(t, requests[0])
+			requireThreadCreate(t, requests[1])
+			require.Len(t, threadSentMessages(t, requests[1]), 3)
+		})
+	}
+}
+
+func TestMessageThreadsSendInFullWhenPinnedFieldsChange(t *testing.T) {
+	t.Parallel()
+
+	tools := []fantasy.Tool{threadWeatherTool()}
+	required := fantasy.ToolChoiceRequired
+	effort := func(effort Effort) fantasy.ProviderOptions {
+		return NewProviderOptions(&ProviderOptions{Effort: &effort})
+	}
+	extraBody := func(body map[string]any) fantasy.ProviderOptions {
+		return NewProviderOptions(&ProviderOptions{ExtraBody: body})
+	}
+	tests := []struct {
+		name          string
+		first, second fantasy.Call
+	}{
+		{"tool choice", fantasy.Call{Tools: tools}, fantasy.Call{Tools: tools, ToolChoice: &required}},
+		{"effort", fantasy.Call{ProviderOptions: effort(EffortLow)}, fantasy.Call{ProviderOptions: effort(EffortHigh)}},
+		{"top level cache control", fantasy.Call{}, fantasy.Call{ProviderOptions: extraBody(map[string]any{"cache_control": map[string]any{"type": "ephemeral"}})}},
+		{"extra body field", fantasy.Call{ProviderOptions: extraBody(map[string]any{"metadata": map[string]any{"user_id": "a"}})}, fantasy.Call{ProviderOptions: extraBody(map[string]any{"metadata": map[string]any{"user_id": "b"}})}},
+	}
+	for _, caller := range threadCallers {
+		for _, tt := range tests {
+			t.Run(caller.name+"/"+tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				server := newFakeThreadServer(t, numberedThreadReply("Hi"))
+				model := newThreadModel(t, server.server.URL)
+				tt.first.Prompt = threadPrompt()
+				tt.second.Prompt = threadContinuedPrompt(tt.first.Prompt, "Hi", "more")
+
+				caller.mustCallWith(t, model, tt.first)
+				caller.mustCallWith(t, model, tt.second)
+
+				// NOTE: The server would answer a changed fixed field with an error, so the second request must not be a continue.
+				requests := server.recorded()
+				require.Len(t, requests, 2)
+				requireThreadCreate(t, requests[0])
+				requireThreadCreate(t, requests[1])
+				require.Len(t, threadSentMessages(t, requests[1]), 3)
+			})
+		}
+	}
+}
+
+func TestMessageThreadsSendTopLevelCacheControlOnEveryRequest(t *testing.T) {
+	t.Parallel()
+
+	for _, caller := range threadCallers {
+		t.Run(caller.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := newFakeThreadServer(t, numberedThreadReply("Hi"))
+			model := newThreadModel(t, server.server.URL)
+			options := NewProviderOptions(&ProviderOptions{ExtraBody: map[string]any{"cache_control": map[string]any{"type": "ephemeral"}}})
+			first := threadPrompt()
+			second := threadContinuedPrompt(first, "Hi", "more")
+
+			caller.mustCallWith(t, model, fantasy.Call{Prompt: first, ProviderOptions: options})
+			caller.mustCallWith(t, model, fantasy.Call{Prompt: second, ProviderOptions: options})
+
+			requests := server.recorded()
+			require.Len(t, requests, 2)
+			requireThreadCreate(t, requests[0])
+			requireThreadContinue(t, requests[1], "msg_1")
+			// NOTE: The top-level breakpoint is a fixed field, so a continue has to repeat it.
+			for _, request := range requests {
+				require.Equal(t, map[string]any{"type": "ephemeral"}, request.body["cache_control"])
+			}
 		})
 	}
 }

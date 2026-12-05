@@ -61,6 +61,8 @@ type messagesRequest struct {
 	params   anthropic.BetaMessageNewParams
 	rawTools []json.RawMessage
 	sampling samplingParams
+	// NOTE: Top-level fields such as cache_control can only be set here, so a thread has to compare them.
+	extraBody map[string]any
 }
 
 func (r messagesRequest) withThreadBeta() messagesRequest {
@@ -86,11 +88,6 @@ func (r messagesRequest) continuingThread(replyID string, added []anthropic.Beta
 }
 
 func (r messagesRequest) options(call fantasy.Call) []option.RequestOption {
-	providerOptions := &ProviderOptions{}
-	if v, ok := call.ProviderOptions[Name]; ok {
-		providerOptions, _ = v.(*ProviderOptions)
-	}
-
 	reqOpts := callUARequestOptions(call)
 	reqOpts = append(reqOpts, callHeadersRequestOptions(call)...)
 	if len(r.rawTools) > 0 {
@@ -98,7 +95,7 @@ func (r messagesRequest) options(call fantasy.Call) []option.RequestOption {
 		reqOpts = append(reqOpts, option.WithJSONSet("tools", r.rawTools))
 	}
 	reqOpts = append(reqOpts, r.sampling.requestOptions()...)
-	for k, v := range providerOptions.ExtraBody {
+	for k, v := range r.extraBody {
 		reqOpts = append(reqOpts, option.WithJSONSet(k, v))
 	}
 	if len(r.params.Betas) > 0 {

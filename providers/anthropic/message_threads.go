@@ -37,8 +37,8 @@ func stripCacheControl(value any) {
 	}
 }
 
-// NOTE: A thread cannot move or drop a breakpoint it has seen, so breakpoints must not decide whether a history matches.
-func digestWithoutCacheControl(values ...any) (threadDigest, error) {
+// NOTE: A round trip through a generic value sorts map keys, so the order of extra fields cannot change a digest.
+func digestJSON(strip bool, values ...any) (threadDigest, error) {
 	hash := sha256.New()
 	for _, value := range values {
 		data, err := json.Marshal(value)
@@ -51,7 +51,9 @@ func digestWithoutCacheControl(values ...any) (threadDigest, error) {
 		if err := decoder.Decode(&decoded); err != nil {
 			return threadDigest{}, err
 		}
-		stripCacheControl(decoded)
+		if strip {
+			stripCacheControl(decoded)
+		}
 		if data, err = json.Marshal(decoded); err != nil {
 			return threadDigest{}, err
 		}
@@ -60,6 +62,15 @@ func digestWithoutCacheControl(values ...any) (threadDigest, error) {
 	var digest threadDigest
 	hash.Sum(digest[:0])
 	return digest, nil
+}
+
+func digestOf(values ...any) (threadDigest, error) {
+	return digestJSON(false, values...)
+}
+
+// NOTE: A message breakpoint can move between calls, but the server cannot move or drop one it has seen.
+func digestWithoutCacheControl(values ...any) (threadDigest, error) {
+	return digestJSON(true, values...)
 }
 
 // NOTE: Text and tool use ids are what tell a replayed reply from the one the server stored.
@@ -104,24 +115,27 @@ func (r assistantReply) sameAs(other assistantReply) bool {
 }
 
 type threadState struct {
-	model string
-	// NOTE: The server keeps the system prompt and tools of a thread, so they are compared apart from the messages.
-	createOnlyDigest threadDigest
-	messageDigests   []threadDigest
+	// NOTE: The server keeps the system prompt, tools and their breakpoints, and a fingerprint of the other fixed fields, so all of them must match.
+	pinnedFieldsDigest threadDigest
+	messageDigests     []threadDigest
 }
 
 func threadStateOf(request messagesRequest) (threadState, error) {
-	createOnlyDigest, err := digestWithoutCacheControl(request.params.System, request.rawTools)
+	params := request.params
+	pinnedFieldsDigest, err := digestOf(
+		params.Model, params.System, request.rawTools, params.ToolChoice, params.Thinking, params.OutputConfig,
+		slices.Sorted(slices.Values(params.Betas)), request.extraBody,
+	)
 	if err != nil {
 		return threadState{}, err
 	}
-	messageDigests := make([]threadDigest, len(request.params.Messages))
-	for i, message := range request.params.Messages {
+	messageDigests := make([]threadDigest, len(params.Messages))
+	for i, message := range params.Messages {
 		if messageDigests[i], err = digestWithoutCacheControl(message); err != nil {
 			return threadState{}, err
 		}
 	}
-	return threadState{model: string(request.params.Model), createOnlyDigest: createOnlyDigest, messageDigests: messageDigests}, nil
+	return threadState{pinnedFieldsDigest: pinnedFieldsDigest, messageDigests: messageDigests}, nil
 }
 
 type messageThread struct {
@@ -135,8 +149,7 @@ func (t messageThread) continuedBy(next threadState, messages []anthropic.BetaMe
 	known := len(t.state.messageDigests)
 	switch {
 	case now.Sub(t.storedAt) > messageThreadLifetime,
-		t.state.model != next.model,
-		t.state.createOnlyDigest != next.createOnlyDigest,
+		t.state.pinnedFieldsDigest != next.pinnedFieldsDigest,
 		len(messages) < known+2,
 		!slices.Equal(next.messageDigests[:known], t.state.messageDigests):
 		return nil, false

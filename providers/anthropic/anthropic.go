@@ -469,7 +469,7 @@ func (a languageModel) prepareRequest(call fantasy.Call) (request messagesReques
 		sampling = samplingParams{}
 	}
 
-	request = messagesRequest{params: *params, sampling: sampling}
+	request = messagesRequest{params: *params, sampling: sampling, extraBody: providerOptions.ExtraBody}
 	if len(call.Tools) > 0 {
 		disableParallelToolUse := false
 		if providerOptions.DisableParallelToolUse != nil {

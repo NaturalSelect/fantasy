@@ -194,6 +194,9 @@ func TestMessageThreadsContinueAfterBreakpointsMove(t *testing.T) {
 	requireSingleRequest(t, completeThreadCall(t, threads, marked, toolUseReply("msg_1", "toolu_1")), "create")
 
 	moved := threadRequest("be brief", threadUser("weather?"), threadAssistant("", "toolu_1"), threadToolResult("toolu_1"))
+	// NOTE: Only message breakpoints can move, because the thread keeps the ones on the system prompt and tools.
+	moved.params.System[0].CacheControl = mark
+	moved.rawTools = marked.rawTools
 	moved.params.Messages[2].OfUser.Content[0].OfToolResult.CacheControl = mark
 	second := requireSingleRequest(t, completeThreadCall(t, threads, moved, threadReply("msg_2", anthropic.BetaStopReasonEndTurn, "sunny")), "continue")
 
@@ -201,6 +204,20 @@ func TestMessageThreadsContinueAfterBreakpointsMove(t *testing.T) {
 	sent, err := json.Marshal(second.params.Messages[0])
 	require.NoError(t, err)
 	require.Contains(t, string(sent), `"cache_control"`, "the breakpoint on the new message is still sent")
+}
+
+func TestMessageThreadsContinueWhenBetasAreReordered(t *testing.T) {
+	t.Parallel()
+
+	threads := newMessageThreads()
+	first := threadRequest("be brief", threadUser("weather?"))
+	first.params.Betas = []anthropic.AnthropicBeta{anthropic.AnthropicBetaComputerUse2025_01_24, anthropic.AnthropicBetaOutput128k2025_02_19}
+	requireSingleRequest(t, completeThreadCall(t, threads, first, toolUseReply("msg_1", "toolu_1")), "create")
+
+	next := threadRequest("be brief", threadUser("weather?"), threadAssistant("", "toolu_1"), threadToolResult("toolu_1"))
+	next.params.Betas = []anthropic.AnthropicBeta{anthropic.AnthropicBetaOutput128k2025_02_19, anthropic.AnthropicBetaComputerUse2025_01_24}
+
+	requireSingleRequest(t, completeThreadCall(t, threads, next, threadReply("msg_2", anthropic.BetaStopReasonEndTurn, "sunny")), "continue")
 }
 
 func TestDigestWithoutCacheControl(t *testing.T) {
@@ -240,8 +257,12 @@ func TestMessageThreadsSendInFullWhenHistoryChanged(t *testing.T) {
 	history := func() []anthropic.BetaMessageParam {
 		return []anthropic.BetaMessageParam{threadUser("weather?"), threadAssistant("", "toolu_1"), threadToolResult("toolu_1")}
 	}
+	mark := anthropic.NewBetaCacheControlEphemeralParam()
+	markedTools := []json.RawMessage{json.RawMessage(`{"name":"weather","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}`)}
 	tests := []struct {
-		name   string
+		name string
+		// NOTE: setup shapes both requests, so only change tells them apart.
+		setup  func(request *messagesRequest)
 		change func(request *messagesRequest)
 	}{
 		{name: "earlier message edited", change: func(r *messagesRequest) { r.params.Messages[0] = threadUser("another question") }},
@@ -254,15 +275,56 @@ func TestMessageThreadsSendInFullWhenHistoryChanged(t *testing.T) {
 		{name: "replayed tool use id changed", change: func(r *messagesRequest) { r.params.Messages[1] = threadAssistant("", "toolu_9") }},
 		{name: "reply replaced by a user message", change: func(r *messagesRequest) { r.params.Messages[1] = threadUser("hello") }},
 		{name: "no message after the reply", change: func(r *messagesRequest) { r.params.Messages = r.params.Messages[:2] }},
+		{
+			name:   "system breakpoint dropped",
+			setup:  func(r *messagesRequest) { r.params.System[0].CacheControl = mark },
+			change: func(r *messagesRequest) { r.params.System[0].CacheControl = anthropic.BetaCacheControlEphemeralParam{} },
+		},
+		{
+			name:   "tools breakpoint dropped",
+			setup:  func(r *messagesRequest) { r.rawTools = markedTools },
+			change: func(r *messagesRequest) { r.rawTools = threadRequest("").rawTools },
+		},
+		{name: "tool choice changed", change: func(r *messagesRequest) {
+			r.params.ToolChoice = anthropic.BetaToolChoiceUnionParam{OfAny: &anthropic.BetaToolChoiceAnyParam{}}
+		}},
+		{name: "thinking changed", change: func(r *messagesRequest) {
+			r.params.Thinking = anthropic.BetaThinkingConfigParamOfEnabled(2048)
+		}},
+		{
+			name: "output config changed",
+			setup: func(r *messagesRequest) {
+				r.params.OutputConfig = anthropic.BetaOutputConfigParam{Effort: anthropic.BetaOutputConfigEffortLow}
+			},
+			change: func(r *messagesRequest) {
+				r.params.OutputConfig = anthropic.BetaOutputConfigParam{Effort: anthropic.BetaOutputConfigEffortHigh}
+			},
+		},
+		{name: "beta added", change: func(r *messagesRequest) {
+			r.params.Betas = []anthropic.AnthropicBeta{anthropic.AnthropicBetaComputerUse2025_01_24}
+		}},
+		{name: "top level cache control added", change: func(r *messagesRequest) {
+			r.extraBody = map[string]any{"cache_control": map[string]any{"type": "ephemeral"}}
+		}},
+		{
+			name:   "extra body field changed",
+			setup:  func(r *messagesRequest) { r.extraBody = map[string]any{"metadata": map[string]any{"user_id": "a"}} },
+			change: func(r *messagesRequest) { r.extraBody = map[string]any{"metadata": map[string]any{"user_id": "b"}} },
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			threads := newMessageThreads()
-			requireSingleRequest(t, completeThreadCall(t, threads, threadRequest("be brief", threadUser("weather?")), toolUseReply("msg_1", "toolu_1")), "create")
-
+			first := threadRequest("be brief", threadUser("weather?"))
 			next := threadRequest("be brief", history()...)
+			if tt.setup != nil {
+				tt.setup(&first)
+				tt.setup(&next)
+			}
+			requireSingleRequest(t, completeThreadCall(t, threads, first, toolUseReply("msg_1", "toolu_1")), "create")
+
 			tt.change(&next)
 			sent := requireSingleRequest(t, completeThreadCall(t, threads, next, toolUseReply("msg_2", "toolu_2")), "create")
 
@@ -553,9 +615,12 @@ func TestMessageThreadsKeepTheCallersRequestIntact(t *testing.T) {
 	t.Parallel()
 
 	threads := newMessageThreads()
-	completeThreadCall(t, threads, threadRequest("be brief", threadUser("weather?")), toolUseReply("msg_1", "toolu_1"))
+	computerUse := []anthropic.AnthropicBeta{anthropic.AnthropicBetaComputerUse2025_01_24}
+	first := threadRequest("be brief", threadUser("weather?"))
+	first.params.Betas = computerUse
+	completeThreadCall(t, threads, first, toolUseReply("msg_1", "toolu_1"))
 	next := threadRequest("be brief", threadUser("weather?"), threadAssistant("", "toolu_1"), threadToolResult("toolu_1"))
-	next.params.Betas = []anthropic.AnthropicBeta{anthropic.AnthropicBetaComputerUse2025_01_24}
+	next.params.Betas = computerUse
 
 	script, _, err := callThread(t, threads, next, threadAPIError(t, 404, string(anthropic.ErrorCodeThreadNotFound)))
 	require.NoError(t, err)
