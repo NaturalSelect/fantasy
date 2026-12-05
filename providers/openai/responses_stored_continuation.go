@@ -175,7 +175,7 @@ func (o responsesLanguageModel) streamStoredResponse(ctx context.Context, params
 	if err != nil {
 		return failedResponseStream(err), func() {}
 	}
-	requestOptions := capture.requestOptions(o.headerFunc, callOptions)
+	requestOptions := capture.streamRequestOptions(o.headerFunc, callOptions)
 	var stream *ssestream.Stream[responses.ResponseStreamEventUnion]
 	// NOTE: The stream carries the error, so a refusal before the first event is seen here.
 	_ = attempt.send(func(request responses.ResponseNewParams) error {

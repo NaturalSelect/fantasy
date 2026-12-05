@@ -770,7 +770,7 @@ func (o responsesLanguageModel) streamResponse(ctx context.Context, params *resp
 	if o.storedChains != nil {
 		return o.streamStoredResponse(ctx, params, capture, callOptions)
 	}
-	stream := o.client.Responses.NewStreaming(ctx, *params, capture.requestOptions(o.headerFunc, callOptions)...)
+	stream := o.client.Responses.NewStreaming(ctx, *params, capture.streamRequestOptions(o.headerFunc, callOptions)...)
 	return stream, func() {}
 }
 
@@ -987,9 +987,11 @@ func (o responsesLanguageModel) Stream(ctx context.Context, call fantasy.Call) (
 	return func(yield func(fantasy.StreamPart) bool) {
 		defer release()
 		var receivedAt time.Time
+		var emittedForEvent bool
 		emit := yield
 		yield = func(part fantasy.StreamPart) bool {
 			part.ReceivedAt = receivedAt
+			emittedForEvent = true
 			return emit(part)
 		}
 		if len(warnings) > 0 {
@@ -1005,6 +1007,7 @@ func (o responsesLanguageModel) Stream(ctx context.Context, call fantasy.Call) (
 			if receivedAt.IsZero() {
 				receivedAt = time.Now()
 			}
+			emittedForEvent = false
 			event := stream.Current()
 
 			switch event.Type {
@@ -1285,6 +1288,11 @@ func (o responsesLanguageModel) Stream(ctx context.Context, call fantasy.Call) (
 				}) {
 					return
 				}
+				return
+			}
+
+			// NOTE: An event without content still shows the server is alive.
+			if !emittedForEvent && !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeKeepalive}) {
 				return
 			}
 		}

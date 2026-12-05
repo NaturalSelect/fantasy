@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"time"
 
 	"charm.land/fantasy/jsonrepair"
 	"charm.land/fantasy/schema"
@@ -150,6 +151,7 @@ type agentSettings struct {
 	tools                   []AgentTool
 	toolChoice              *ToolChoice
 	maxRetries              *int
+	streamIdleTimeout       time.Duration
 	maxParallelToolCalls    int
 
 	model LanguageModel
@@ -1020,7 +1022,7 @@ func (a *agent) Stream(ctx context.Context, opts AgentStreamCall) (*AgentResult,
 			}
 
 			// Create the stream
-			stream, err := retryModel.Stream(ctx, streamCall)
+			stream, err := StreamWithIdleTimeout(ctx, retryModel, streamCall, a.settings.streamIdleTimeout)
 			if err != nil {
 				return stepExecutionResult{}, err
 			}
@@ -1375,6 +1377,13 @@ func WithRepairToolCall(fn RepairToolCallFunction) AgentOption {
 func WithMaxRetries(maxRetries int) AgentOption {
 	return func(s *agentSettings) {
 		s.maxRetries = &maxRetries
+	}
+}
+
+// WithStreamIdleTimeout ends a streamed step after timeout without data and retries it, which also cuts off a model that stays silent while it reasons; zero turns it off.
+func WithStreamIdleTimeout(timeout time.Duration) AgentOption {
+	return func(s *agentSettings) {
+		s.streamIdleTimeout = timeout
 	}
 }
 

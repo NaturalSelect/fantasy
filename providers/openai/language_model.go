@@ -194,6 +194,33 @@ func (b *drainOnCloseBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
+func (c *responseCapture) streamRequestOptions(headerFunc LanguageModelHeaderFunc, opts []option.RequestOption) []option.RequestOption {
+	return append(c.requestOptions(headerFunc, opts), option.WithMiddleware(streamActivityMiddleware))
+}
+
+// NOTE: SSE comment lines never reach the decoded stream, so liveness is read off the wire.
+func streamActivityMiddleware(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+	res, err := next(req)
+	if err != nil || res == nil || res.Body == nil {
+		return res, err
+	}
+	res.Body = &streamActivityBody{ReadCloser: res.Body, ctx: req.Context()}
+	return res, err
+}
+
+type streamActivityBody struct {
+	io.ReadCloser
+	ctx context.Context
+}
+
+func (b *streamActivityBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		fantasy.NoteStreamActivity(b.ctx)
+	}
+	return n, err
+}
+
 // header returns the captured response headers, with any HTTP trailers
 // merged in (trailer keys win on collision), or nil when no response was
 // captured. The header func runs after the response body has been fully
@@ -473,7 +500,7 @@ func (o languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.S
 		IncludeUsage: openai.Bool(true),
 	}
 
-	stream := o.client.Chat.Completions.NewStreaming(ctx, *params, capture.requestOptions(o.headerFunc, append(callUARequestOptions(call), callHeadersRequestOptions(call)...))...)
+	stream := o.client.Chat.Completions.NewStreaming(ctx, *params, capture.streamRequestOptions(o.headerFunc, append(callUARequestOptions(call), callHeadersRequestOptions(call)...))...)
 	isActiveText := false
 	toolCalls := make(map[int64]streamToolCall)
 

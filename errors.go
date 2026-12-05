@@ -142,6 +142,9 @@ func NewIncompleteStreamError() *ProviderError {
 	}
 }
 
+// ErrStreamIdleTimeout is the cause of the retryable error that ends a stream after the configured idle time.
+var ErrStreamIdleTimeout = errors.New("stream idle timeout")
+
 // http2TransportErrorFragments are message fragments that identify a
 // transient HTTP/2 transport failure. Go's standard library carries its own
 // copy of the http2 package, since Go 1.27 at net/http/internal/http2, whose
