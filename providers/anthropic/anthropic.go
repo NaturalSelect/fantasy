@@ -291,11 +291,11 @@ func (a *provider) LanguageModel(ctx context.Context, modelID string) (fantasy.L
 	clientOptions = append(clientOptions, option.WithMaxRetries(0))
 
 	if a.options.apiKey != "" && !a.options.useBedrock {
-		// NOTE: SDK v2 WithAPIKey sends a Bearer Authorization header, so set x-api-key by hand.
+		// NOTE: SDK v2 WithAPIKey only sends a Bearer Authorization header, so also send x-api-key for servers that only read it.
 		clientOptions = append(
 			clientOptions,
+			option.WithAPIKey(a.options.apiKey),
 			option.WithHeader("X-Api-Key", a.options.apiKey),
-			option.WithHeaderDel("Authorization"),
 		)
 	}
 	if !a.options.useBedrock && a.options.baseURL != "" {

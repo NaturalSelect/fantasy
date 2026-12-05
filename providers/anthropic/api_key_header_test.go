@@ -12,7 +12,7 @@ import (
 )
 
 func TestAPIKeyHeader(t *testing.T) {
-	// NOTE: The SDK reads ANTHROPIC_API_KEY as a Bearer token, so the env must not leak into the request.
+	// NOTE: The SDK reads ANTHROPIC_API_KEY as a Bearer token, so check the explicit key still wins over it.
 	t.Setenv("ANTHROPIC_API_KEY", "env-key")
 
 	var captured http.Header
@@ -38,5 +38,5 @@ func TestAPIKeyHeader(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, "test-api-key", captured.Get("X-Api-Key"))
-	assert.Empty(t, captured.Values("Authorization"))
+	assert.Equal(t, []string{"Bearer test-api-key"}, captured.Values("Authorization"))
 }
