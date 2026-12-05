@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 )
 
 // ImageCall represents a call to an image generation model.
@@ -93,9 +94,68 @@ func (r *ImageResponse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ImageStreamPartType represents the type of an image stream part.
+type ImageStreamPartType string
+
+const (
+	// ImageStreamPartTypeWarnings carries the call warnings in Warnings.
+	ImageStreamPartTypeWarnings ImageStreamPartType = "warnings"
+	// ImageStreamPartTypePartialImage carries a preview of an image that is still being rendered in Image.
+	ImageStreamPartTypePartialImage ImageStreamPartType = "partial_image"
+	// ImageStreamPartTypeImage carries a finished image in Image.
+	ImageStreamPartTypeImage ImageStreamPartType = "image"
+	// ImageStreamPartTypeFinish ends the stream and carries Model, Usage and ProviderMetadata.
+	ImageStreamPartTypeFinish ImageStreamPartType = "finish"
+	// ImageStreamPartTypeError ends the stream and carries the failure in Error.
+	ImageStreamPartTypeError ImageStreamPartType = "error"
+)
+
+// ImageStreamPart represents a part of a streaming image response.
+type ImageStreamPart struct {
+	Type     ImageStreamPartType `json:"type"`
+	Image    FileContent         `json:"image"`
+	Warnings []CallWarning       `json:"warnings"`
+	Model    string              `json:"model"`
+	Usage    Usage               `json:"usage"`
+	Error    error               `json:"error"`
+
+	ProviderMetadata ProviderMetadata `json:"provider_metadata"`
+}
+
+// ImageStreamResponse represents a streaming image response sequence.
+type ImageStreamResponse = iter.Seq[ImageStreamPart]
+
+// StreamGeneratedImages streams the result of model.Generate, for models that
+// cannot stream natively. Generate runs when iteration starts, so every
+// failure, including an invalid call, arrives as an error part.
+func StreamGeneratedImages(ctx context.Context, model ImageModel, call ImageCall) ImageStreamResponse {
+	return func(yield func(ImageStreamPart) bool) {
+		response, err := model.Generate(ctx, call)
+		if err != nil {
+			yield(ImageStreamPart{Type: ImageStreamPartTypeError, Error: err})
+			return
+		}
+		if len(response.Warnings) > 0 && !yield(ImageStreamPart{Type: ImageStreamPartTypeWarnings, Warnings: response.Warnings}) {
+			return
+		}
+		for _, image := range response.Images {
+			if !yield(ImageStreamPart{Type: ImageStreamPartTypeImage, Image: image}) {
+				return
+			}
+		}
+		yield(ImageStreamPart{
+			Type:             ImageStreamPartTypeFinish,
+			Model:            response.Model,
+			Usage:            response.Usage,
+			ProviderMetadata: response.ProviderMetadata,
+		})
+	}
+}
+
 // ImageModel represents a model that can generate images.
 type ImageModel interface {
 	Generate(context.Context, ImageCall) (*ImageResponse, error)
+	Stream(context.Context, ImageCall) (ImageStreamResponse, error)
 
 	Provider() string
 	Model() string

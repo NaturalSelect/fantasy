@@ -41,33 +41,17 @@ func (m imageModel) Provider() string {
 // Generate implements fantasy.ImageModel. It edits the reference images when
 // the call has any, and generates from the prompt alone otherwise.
 func (m imageModel) Generate(ctx context.Context, call fantasy.ImageCall) (*fantasy.ImageResponse, error) {
-	if err := call.Validate(); err != nil {
-		return nil, err
-	}
-	if call.Prompt == "" {
-		return nil, &fantasy.Error{Title: "invalid argument", Message: "image prompt is empty"}
-	}
-	if call.N != nil && *call.N > 10 {
-		return nil, &fantasy.Error{Title: "invalid argument", Message: "n must be between 1 and 10"}
-	}
-	if m.modelID == "dall-e-3" && len(call.Files) == 0 && call.N != nil && *call.N != 1 {
-		return nil, &fantasy.Error{Title: "invalid argument", Message: "dall-e-3 requires n = 1"}
-	}
-	if strings.HasPrefix(m.modelID, "gpt-image") && len(call.Files) > 16 {
-		return nil, &fantasy.Error{Title: "invalid argument", Message: "GPT image edits accept at most 16 input images"}
-	}
-	options, err := imageProviderOptions(call)
+	options, warnings, err := m.prepareCall(call)
 	if err != nil {
 		return nil, err
 	}
-	if options.InputFidelity != nil {
-		switch openai.ImageEditParamsInputFidelity(*options.InputFidelity) {
-		case openai.ImageEditParamsInputFidelityHigh, openai.ImageEditParamsInputFidelityLow:
-		default:
-			return nil, &fantasy.Error{Title: "invalid argument", Message: `input_fidelity must be "high" or "low"`}
-		}
+	if options.PartialImages != nil {
+		warnings = append(warnings, fantasy.CallWarning{
+			Type:    fantasy.CallWarningTypeUnsupportedSetting,
+			Setting: "partial_images",
+			Message: "only used when streaming GPT image models",
+		})
 	}
-	warnings := imageCallWarnings(call, options)
 	requestOptions := imageCallRequestOptions(call)
 
 	var response *openai.ImagesResponse
@@ -85,6 +69,38 @@ func (m imageModel) Generate(ctx context.Context, call fantasy.ImageCall) (*fant
 	}
 
 	return toImageResponse(response, m.modelID, warnings)
+}
+
+// prepareCall validates the call and returns the options and warnings that
+// apply to it, whether it is sent as a request or as a stream.
+func (m imageModel) prepareCall(call fantasy.ImageCall) (*ImageProviderOptions, []fantasy.CallWarning, error) {
+	if err := call.Validate(); err != nil {
+		return nil, nil, err
+	}
+	if call.Prompt == "" {
+		return nil, nil, &fantasy.Error{Title: "invalid argument", Message: "image prompt is empty"}
+	}
+	if call.N != nil && *call.N > 10 {
+		return nil, nil, &fantasy.Error{Title: "invalid argument", Message: "n must be between 1 and 10"}
+	}
+	if m.modelID == "dall-e-3" && len(call.Files) == 0 && call.N != nil && *call.N != 1 {
+		return nil, nil, &fantasy.Error{Title: "invalid argument", Message: "dall-e-3 requires n = 1"}
+	}
+	if strings.HasPrefix(m.modelID, "gpt-image") && len(call.Files) > 16 {
+		return nil, nil, &fantasy.Error{Title: "invalid argument", Message: "GPT image edits accept at most 16 input images"}
+	}
+	options, err := imageProviderOptions(call)
+	if err != nil {
+		return nil, nil, err
+	}
+	if options.InputFidelity != nil {
+		switch openai.ImageEditParamsInputFidelity(*options.InputFidelity) {
+		case openai.ImageEditParamsInputFidelityHigh, openai.ImageEditParamsInputFidelityLow:
+		default:
+			return nil, nil, &fantasy.Error{Title: "invalid argument", Message: `input_fidelity must be "high" or "low"`}
+		}
+	}
+	return options, imageCallWarnings(call, options), nil
 }
 
 func imageProviderOptions(call fantasy.ImageCall) (*ImageProviderOptions, error) {
@@ -260,11 +276,11 @@ func toImageResponse(response *openai.ImagesResponse, modelID string, warnings [
 	urlOnly, empty := 0, 0
 	images := make([]fantasy.FileContent, 0, len(response.Data))
 	for _, image := range response.Data {
-		data, err := base64.StdEncoding.DecodeString(image.B64JSON)
+		file, err := toImageFile(image.B64JSON, string(response.OutputFormat))
 		if err != nil {
-			return nil, &fantasy.Error{Title: "invalid response", Message: "generated image is not valid base64", Cause: err}
+			return nil, err
 		}
-		if len(data) == 0 {
+		if len(file.Data) == 0 {
 			if image.URL != "" {
 				urlOnly++
 			} else {
@@ -272,13 +288,6 @@ func toImageResponse(response *openai.ImagesResponse, modelID string, warnings [
 			}
 			continue
 		}
-		var mediaType string
-		if response.OutputFormat != "" {
-			mediaType = "image/" + string(response.OutputFormat)
-		} else {
-			mediaType = http.DetectContentType(data)
-		}
-		file := fantasy.FileContent{MediaType: mediaType, Data: data}
 		if image.RevisedPrompt != "" {
 			file.ProviderMetadata = fantasy.ProviderMetadata{Name: &ImageFileMetadata{RevisedPrompt: image.RevisedPrompt}}
 		}
@@ -314,6 +323,22 @@ func toImageResponse(response *openai.ImagesResponse, modelID string, warnings [
 			TotalTokens:  response.Usage.TotalTokens,
 		},
 	}, nil
+}
+
+// toImageFile decodes a base64 image. It returns an empty file when there is no data.
+func toImageFile(b64JSON, outputFormat string) (fantasy.FileContent, error) {
+	data, err := base64.StdEncoding.DecodeString(b64JSON)
+	if err != nil {
+		return fantasy.FileContent{}, &fantasy.Error{Title: "invalid response", Message: "generated image is not valid base64", Cause: err}
+	}
+	if len(data) == 0 {
+		return fantasy.FileContent{}, nil
+	}
+	mediaType := http.DetectContentType(data)
+	if outputFormat != "" {
+		mediaType = "image/" + outputFormat
+	}
+	return fantasy.FileContent{MediaType: mediaType, Data: data}, nil
 }
 
 func imageResponseMetadata(response *openai.ImagesResponse) fantasy.ProviderMetadata {

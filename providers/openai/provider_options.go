@@ -232,6 +232,8 @@ type ImageProviderOptions struct {
 	// NOTE: style only applies when generating without reference images.
 	Style *string `json:"style"`
 	User  *string `json:"user"`
+	// NOTE: partial images (0-3) is the number of previews a GPT image model streams before the final image.
+	PartialImages *int64 `json:"partial_images,omitempty"`
 }
 
 // Options implements the ProviderOptions interface.

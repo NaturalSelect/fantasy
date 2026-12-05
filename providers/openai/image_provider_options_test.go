@@ -10,7 +10,7 @@ import (
 
 func TestImageProviderOptions_JSON(t *testing.T) {
 	t.Parallel()
-	opts := ImageProviderOptions{InputFidelity: new("high")}
+	opts := ImageProviderOptions{InputFidelity: new("high"), PartialImages: new(int64(2))}
 	data, err := json.Marshal(opts)
 	require.NoError(t, err)
 	var direct ImageProviderOptions

@@ -92,6 +92,10 @@ func (m *imageModel) Generate(ctx context.Context, call fantasy.ImageCall) (*fan
 	return m.generateWithGemini(ctx, call, options)
 }
 
+func (m *imageModel) Stream(ctx context.Context, call fantasy.ImageCall) (fantasy.ImageStreamResponse, error) {
+	return fantasy.StreamGeneratedImages(ctx, m, call), nil
+}
+
 func imageProviderOptions(call fantasy.ImageCall) (*ImageProviderOptions, error) {
 	v, ok := call.ProviderOptions[Name]
 	if !ok {

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -774,5 +775,41 @@ func TestImageModel_Imagen(t *testing.T) {
 		_, err := model.Generate(t.Context(), fantasy.ImageCall{Prompt: "a cat"})
 		require.ErrorContains(t, err, "no image generated")
 		require.ErrorContains(t, err, "blocked by policy")
+	})
+}
+
+func TestImageModel_Stream(t *testing.T) {
+	t.Parallel()
+
+	t.Run("should stream the generated image then finish", func(t *testing.T) {
+		t.Parallel()
+
+		model, request := newGeminiImageModel(t, geminiImageResponse(inlineImagePart("final-image")), "gemini-2.5-flash-image")
+
+		stream, err := model.Stream(t.Context(), fantasy.ImageCall{Prompt: "a cat"})
+		require.NoError(t, err)
+		parts := slices.Collect(stream)
+
+		require.Len(t, parts, 2)
+		require.Equal(t, fantasy.ImageStreamPartTypeImage, parts[0].Type)
+		require.Equal(t, []byte("final-image"), parts[0].Image.Data)
+		require.Equal(t, fantasy.ImageStreamPartTypeFinish, parts[1].Type)
+		require.NotEmpty(t, parts[1].Model)
+		require.EqualValues(t, 1295, parts[1].Usage.TotalTokens)
+		require.True(t, strings.HasSuffix(request.path, "gemini-2.5-flash-image:generateContent"), request.path)
+	})
+
+	t.Run("should stream a failure as the only part", func(t *testing.T) {
+		t.Parallel()
+
+		model, _ := newGeminiImageModel(t, map[string]any{"candidates": []any{map[string]any{"finishReason": "SAFETY"}}}, "gemini-2.5-flash-image")
+
+		stream, err := model.Stream(t.Context(), fantasy.ImageCall{Prompt: "a cat"})
+		require.NoError(t, err)
+		parts := slices.Collect(stream)
+
+		require.Len(t, parts, 1)
+		require.Equal(t, fantasy.ImageStreamPartTypeError, parts[0].Type)
+		require.ErrorContains(t, parts[0].Error, "SAFETY")
 	})
 }
