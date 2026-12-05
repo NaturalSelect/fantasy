@@ -16,6 +16,7 @@ import (
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/object"
+	"charm.land/fantasy/providers/internal/streamactivity"
 	"charm.land/fantasy/schema"
 	"github.com/charmbracelet/openai-go"
 	"github.com/charmbracelet/openai-go/option"
@@ -195,30 +196,7 @@ func (b *drainOnCloseBody) Close() error {
 }
 
 func (c *responseCapture) streamRequestOptions(headerFunc LanguageModelHeaderFunc, opts []option.RequestOption) []option.RequestOption {
-	return append(c.requestOptions(headerFunc, opts), option.WithMiddleware(streamActivityMiddleware))
-}
-
-// NOTE: SSE comment lines never reach the decoded stream, so liveness is read off the wire.
-func streamActivityMiddleware(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
-	res, err := next(req)
-	if err != nil || res == nil || res.Body == nil {
-		return res, err
-	}
-	res.Body = &streamActivityBody{ReadCloser: res.Body, ctx: req.Context()}
-	return res, err
-}
-
-type streamActivityBody struct {
-	io.ReadCloser
-	ctx context.Context
-}
-
-func (b *streamActivityBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if n > 0 {
-		fantasy.NoteStreamActivity(b.ctx)
-	}
-	return n, err
+	return append(c.requestOptions(headerFunc, opts), option.WithMiddleware(streamactivity.Middleware))
 }
 
 // header returns the captured response headers, with any HTTP trailers

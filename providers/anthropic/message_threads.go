@@ -333,7 +333,7 @@ func (a languageModel) createMessage(ctx context.Context, call fantasy.Call, req
 // NOTE: The returned func records the finished message, so the caller runs it once the stream has ended.
 func (a languageModel) openMessageStream(ctx context.Context, call fantasy.Call, request messagesRequest) (*ssestream.Stream[anthropic.BetaRawMessageStreamEventUnion], func(anthropic.BetaMessage)) {
 	if a.threads == nil {
-		return a.client.Beta.Messages.NewStreaming(ctx, request.params, request.options(call)...), func(anthropic.BetaMessage) {}
+		return a.client.Beta.Messages.NewStreaming(ctx, request.params, request.streamOptions(call)...), func(anthropic.BetaMessage) {}
 	}
 	attempt, err := a.threads.beginAttempt(request)
 	if err != nil {
@@ -345,7 +345,7 @@ func (a languageModel) openMessageStream(ctx context.Context, call fantasy.Call,
 		if stream != nil {
 			_ = stream.Close()
 		}
-		stream = a.client.Beta.Messages.NewStreaming(ctx, request.params, request.options(call)...)
+		stream = a.client.Beta.Messages.NewStreaming(ctx, request.params, request.streamOptions(call)...)
 		return stream.Err()
 	})
 	return stream, attempt.record

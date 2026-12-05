@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"charm.land/fantasy"
+	"charm.land/fantasy/providers/internal/streamactivity"
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
 )
@@ -103,4 +104,8 @@ func (r messagesRequest) options(call fantasy.Call) []option.RequestOption {
 		reqOpts = append(reqOpts, option.WithQuery("beta", "true"))
 	}
 	return reqOpts
+}
+
+func (r messagesRequest) streamOptions(call fantasy.Call) []option.RequestOption {
+	return append(r.options(call), option.WithMiddleware(streamactivity.Middleware))
 }
