@@ -1060,7 +1060,8 @@ func (o languageModel) streamObjectWithJSONMode(ctx context.Context, call fantas
 		IncludeUsage: openai.Bool(true),
 	}
 
-	stream := o.client.Chat.Completions.NewStreaming(ctx, *params, append(objectCallUARequestOptions(call), objectCallHeadersRequestOptions(call)...)...)
+	requestOptions := append(objectCallUARequestOptions(call), objectCallHeadersRequestOptions(call)...)
+	stream := o.client.Chat.Completions.NewStreaming(ctx, *params, append(requestOptions, option.WithMiddleware(streamactivity.Middleware))...)
 
 	return func(yield func(fantasy.ObjectStreamPart) bool) {
 		if len(warnings) > 0 {

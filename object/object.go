@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"time"
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/schema"
@@ -73,11 +74,21 @@ func Stream[T any](
 	model fantasy.LanguageModel,
 	opts fantasy.ObjectCall,
 ) (*fantasy.StreamObjectResult[T], error) {
+	return StreamWithIdleTimeout[T](ctx, model, opts, 0)
+}
+
+// StreamWithIdleTimeout is Stream that ends with a retryable error after timeout without data, and leaves the stream unchanged when timeout is not positive.
+func StreamWithIdleTimeout[T any](
+	ctx context.Context,
+	model fantasy.LanguageModel,
+	opts fantasy.ObjectCall,
+	timeout time.Duration,
+) (*fantasy.StreamObjectResult[T], error) {
 	var zero T
 	s := schema.Generate(reflect.TypeOf(zero))
 	opts.Schema = s
 
-	stream, err := model.StreamObject(ctx, opts)
+	stream, err := fantasy.StreamObjectWithIdleTimeout(ctx, model, opts, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -317,6 +328,8 @@ func StreamWithTool(
 		var streamErr error
 
 		for part := range stream {
+			// NOTE: A part that makes no object part still shows the model is alive.
+			fantasy.NoteStreamActivity(ctx)
 			switch part.Type {
 			case fantasy.StreamPartTypeTextDelta:
 				accumulated += part.Delta
@@ -529,6 +542,8 @@ func StreamWithText(
 		var streamErr error
 
 		for part := range stream {
+			// NOTE: A part that makes no object part still shows the model is alive.
+			fantasy.NoteStreamActivity(ctx)
 			switch part.Type {
 			case fantasy.StreamPartTypeTextDelta:
 				accumulated += part.Delta

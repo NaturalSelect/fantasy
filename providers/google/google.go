@@ -1236,6 +1236,8 @@ func (g *languageModel) streamObjectWithJSONMode(ctx context.Context, call fanta
 				})
 				return
 			}
+			// NOTE: A chunk that makes no object part still shows the model is alive.
+			fantasy.NoteStreamActivity(ctx)
 
 			if len(resp.Candidates) > 0 && resp.Candidates[0].Content != nil {
 				for _, part := range resp.Candidates[0].Content.Parts {

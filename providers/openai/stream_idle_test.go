@@ -17,7 +17,19 @@ const (
 	sseIdleTimeout  = 200 * time.Millisecond
 	sseCommentGap   = 40 * time.Millisecond
 	sseCommentCount = 8
+	idleObjectJSON  = `{"answer":"hi"}`
 )
+
+func idleObjectCall() fantasy.ObjectCall {
+	return fantasy.ObjectCall{
+		Prompt: testPrompt,
+		Schema: fantasy.Schema{
+			Type:       "object",
+			Properties: map[string]*fantasy.Schema{"answer": {Type: "string"}},
+			Required:   []string{"answer"},
+		},
+	}
+}
 
 type idleSSEAPI struct {
 	name  string
@@ -30,7 +42,7 @@ func idleSSEAPIs() []idleSSEAPI {
 	responsesStart := responsesSSEEvent("response.created", `{"type":"response.created","response":{"id":"resp_01","status":"in_progress","output":[]}}`) +
 		responsesSSEEvent("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_01","type":"message","role":"assistant","status":"in_progress","content":[]}}`) +
 		responsesSSEEvent("response.content_part.added", `{"type":"response.content_part.added","output_index":0,"content_index":0,"item_id":"msg_01","part":{"type":"output_text","text":""}}`) +
-		responsesSSEEvent("response.output_text.delta", `{"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg_01","delta":"hi"}`)
+		responsesSSEEvent("response.output_text.delta", `{"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg_01","delta":"{\"answer\":\"hi\"}"}`)
 	responsesEnd := responsesSSEEvent("response.completed", `{"type":"response.completed","response":{"id":"resp_01","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
 	return []idleSSEAPI{
 		{
@@ -43,7 +55,7 @@ func idleSSEAPIs() []idleSSEAPI {
 				require.NoError(t, err)
 				return model
 			},
-			start: `data: {"id":"chat_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}` + "\n\n",
+			start: `data: {"id":"chat_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"{\"answer\":\"hi\"}"},"finish_reason":null}]}` + "\n\n",
 			end: `data: {"id":"chat_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
 				"data: [DONE]\n\n",
 		},
@@ -243,11 +255,11 @@ func TestResponsesWebSocketStream_IdleTimeoutKeepsAFinishedSocketPooled(t *testi
 	require.Len(t, pool.idle, 1)
 }
 
-func TestResponsesWebSocketStream_ContentlessEventsKeepASocketAlive(t *testing.T) {
-	t.Parallel()
-
+// slowSocketServer answers one request with the created event, then contentless events spread over more than the idle timeout, then the rest of the response.
+func slowSocketServer(t *testing.T, text string) *httptest.Server {
+	t.Helper()
 	inProgress := jsonText(map[string]any{"type": "response.in_progress", "response": map[string]any{"id": "resp_1", "status": "in_progress", "output": []any{}}})
-	events := socketTextResponse("resp_1", "hi")
+	events := socketTextResponse("resp_1", text)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -277,6 +289,13 @@ func TestResponsesWebSocketStream_ContentlessEventsKeepASocketAlive(t *testing.T
 		}
 	}))
 	t.Cleanup(server.Close)
+	return server
+}
+
+func TestResponsesWebSocketStream_ContentlessEventsKeepASocketAlive(t *testing.T) {
+	t.Parallel()
+
+	server := slowSocketServer(t, "hi")
 
 	stream, err := fantasy.StreamWithIdleTimeout(t.Context(), newResponsesSocketModel(t, server.URL), fantasy.Call{Prompt: testPrompt}, sseIdleTimeout)
 	require.NoError(t, err)
@@ -284,4 +303,115 @@ func TestResponsesWebSocketStream_ContentlessEventsKeepASocketAlive(t *testing.T
 	parts := drainStream(stream)
 	requireStreamFinish(t, parts)
 	require.Equal(t, "hi", streamText(parts))
+}
+
+// collectIdleObject drains an object stream and reports whether it finished and the last error part.
+func collectIdleObject(t *testing.T, model fantasy.LanguageModel) (parts []fantasy.ObjectStreamPart) {
+	t.Helper()
+	stream, err := fantasy.StreamObjectWithIdleTimeout(t.Context(), model, idleObjectCall(), sseIdleTimeout)
+	require.NoError(t, err)
+	for part := range stream {
+		parts = append(parts, part)
+	}
+	require.NotEmpty(t, parts)
+	return parts
+}
+
+func requireObjectFinished(t *testing.T, parts []fantasy.ObjectStreamPart) {
+	t.Helper()
+	for _, part := range parts {
+		require.NotEqual(t, fantasy.ObjectStreamPartTypeError, part.Type, "unexpected error: %v", part.Error)
+	}
+	require.Equal(t, fantasy.ObjectStreamPartTypeFinish, parts[len(parts)-1].Type)
+}
+
+func requireObjectIdleTimeout(t *testing.T, parts []fantasy.ObjectStreamPart) {
+	t.Helper()
+	last := parts[len(parts)-1]
+	require.Equal(t, fantasy.ObjectStreamPartTypeError, last.Type)
+	require.ErrorIs(t, last.Error, fantasy.ErrStreamIdleTimeout)
+	require.NotErrorIs(t, last.Error, context.Canceled)
+	var providerErr *fantasy.ProviderError
+	require.ErrorAs(t, last.Error, &providerErr)
+	require.True(t, providerErr.IsRetryable())
+}
+
+func TestStreamObjectIdleTimeout_SSECommentLinesKeepTheStreamAlive(t *testing.T) {
+	t.Parallel()
+
+	for _, api := range idleSSEAPIs() {
+		t.Run(api.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := serveIdleSSE(t, func(_ *http.Request, send func(string)) {
+				for range sseCommentCount {
+					send(": keepalive\n\n")
+					time.Sleep(sseCommentGap)
+				}
+				send(api.start)
+				send(api.end)
+			})
+
+			requireObjectFinished(t, collectIdleObject(t, api.model(t, server.URL)))
+		})
+	}
+}
+
+func TestStreamObjectIdleTimeout_ASilentSSEStreamIsCutOff(t *testing.T) {
+	t.Parallel()
+
+	for _, api := range idleSSEAPIs() {
+		t.Run(api.name, func(t *testing.T) {
+			t.Parallel()
+
+			requestEnded := make(chan struct{})
+			server := serveIdleSSE(t, func(r *http.Request, send func(string)) {
+				defer close(requestEnded)
+				send(api.start)
+				<-r.Context().Done()
+			})
+
+			parts := collectIdleObject(t, api.model(t, server.URL))
+
+			var sawObject bool
+			for _, part := range parts {
+				sawObject = sawObject || part.Type == fantasy.ObjectStreamPartTypeObject
+			}
+			require.True(t, sawObject, "the object before the silence should still be delivered")
+			requireObjectIdleTimeout(t, parts)
+
+			select {
+			case <-requestEnded:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the server never saw the request end")
+			}
+		})
+	}
+}
+
+func TestResponsesWebSocketStreamObject_ContentlessEventsKeepASocketAlive(t *testing.T) {
+	t.Parallel()
+
+	server := slowSocketServer(t, idleObjectJSON)
+
+	requireObjectFinished(t, collectIdleObject(t, newResponsesSocketModel(t, server.URL)))
+}
+
+func TestResponsesWebSocketStreamObject_IdleTimeoutClosesASilentSocket(t *testing.T) {
+	t.Parallel()
+
+	server := newFakeResponsesSocketServer(t, func(_, _ int, _ map[string]any) socketReply {
+		return socketReply{events: []string{socketCreatedEvent("resp_1")}}
+	})
+	provider := newResponsesSocketProvider(t, server.server.URL)
+	model, err := provider.LanguageModel(t.Context(), "gpt-4.1")
+	require.NoError(t, err)
+
+	requireObjectIdleTimeout(t, collectIdleObject(t, model))
+
+	server.requireClosedConnections(1)
+	pool := socketPool(t, provider)
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	require.Empty(t, pool.idle)
 }

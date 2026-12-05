@@ -123,3 +123,94 @@ func TestStreamIdleTimeout_ASilentStreamIsCutOff(t *testing.T) {
 		})
 	}
 }
+
+func idleToolHead() string {
+	return anthropicSSEEvent("message_start", `{"type":"message_start","message":{"id":"msg_idle","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":0}}}`) +
+		anthropicSSEEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"generate_object","input":{}}}`)
+}
+
+func idleToolTail() string {
+	return anthropicSSEEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"answer\":\"hi\"}"}}`) +
+		anthropicSSEEvent("content_block_stop", `{"type":"content_block_stop","index":0}`) +
+		anthropicSSEEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":1}}`) +
+		anthropicSSEEvent("message_stop", `{"type":"message_stop"}`)
+}
+
+func idleObjectStream(t *testing.T, url string, opts []Option) fantasy.ObjectStreamResponse {
+	t.Helper()
+	provider, err := New(append([]Option{WithAPIKey("test-api-key"), WithBaseURL(url)}, opts...)...)
+	require.NoError(t, err)
+	model, err := provider.LanguageModel(t.Context(), "claude-sonnet-4-20250514")
+	require.NoError(t, err)
+	stream, err := fantasy.StreamObjectWithIdleTimeout(t.Context(), model, fantasy.ObjectCall{
+		Prompt: testPrompt(),
+		Schema: fantasy.Schema{
+			Type:       "object",
+			Properties: map[string]*fantasy.Schema{"answer": {Type: "string"}},
+			Required:   []string{"answer"},
+		},
+	}, idleTestTimeout)
+	require.NoError(t, err)
+	return stream
+}
+
+func TestStreamObjectIdleTimeout_PingEventsKeepTheStreamAlive(t *testing.T) {
+	t.Parallel()
+
+	for name, opts := range idleTestModels() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			server := serveIdleStream(t, func(_ *http.Request, send func(string)) {
+				send(idleToolHead())
+				for range idleTestPingCount {
+					time.Sleep(idleTestPingGap)
+					send(anthropicSSEEvent("ping", `{"type":"ping"}`))
+				}
+				send(idleToolTail())
+			})
+
+			var parts []fantasy.ObjectStreamPart
+			for part := range idleObjectStream(t, server.URL, opts) {
+				require.NotEqual(t, fantasy.ObjectStreamPartTypeError, part.Type, "unexpected error: %v", part.Error)
+				parts = append(parts, part)
+			}
+			require.NotEmpty(t, parts)
+			require.Equal(t, fantasy.ObjectStreamPartTypeFinish, parts[len(parts)-1].Type)
+		})
+	}
+}
+
+func TestStreamObjectIdleTimeout_ASilentStreamIsCutOff(t *testing.T) {
+	t.Parallel()
+
+	for name, opts := range idleTestModels() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			requestEnded := make(chan struct{})
+			server := serveIdleStream(t, func(r *http.Request, send func(string)) {
+				defer close(requestEnded)
+				send(idleToolHead())
+				<-r.Context().Done()
+			})
+
+			var last fantasy.ObjectStreamPart
+			for part := range idleObjectStream(t, server.URL, opts) {
+				last = part
+			}
+			require.Equal(t, fantasy.ObjectStreamPartTypeError, last.Type)
+			require.ErrorIs(t, last.Error, fantasy.ErrStreamIdleTimeout)
+			require.NotErrorIs(t, last.Error, context.Canceled)
+			var providerErr *fantasy.ProviderError
+			require.ErrorAs(t, last.Error, &providerErr)
+			require.True(t, providerErr.IsRetryable())
+
+			select {
+			case <-requestEnded:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the server never saw the request end")
+			}
+		})
+	}
+}

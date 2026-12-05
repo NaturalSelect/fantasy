@@ -1623,6 +1623,8 @@ func (o responsesLanguageModel) streamObjectWithJSONMode(ctx context.Context, ca
 
 		for stream.Next() {
 			event := stream.Current()
+			// NOTE: A socket has no response body to read, so each event is what shows the server is alive.
+			fantasy.NoteStreamActivity(ctx)
 
 			switch event.Type {
 			case "response.created":
