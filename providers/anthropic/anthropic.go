@@ -11,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -135,6 +136,17 @@ type options struct {
 // usesVertex reports whether requests go to Vertex AI.
 func (o options) usesVertex() bool {
 	return o.vertexProject != "" && o.vertexLocation != ""
+}
+
+// NOTE: The SDK reads ANTHROPIC_API_KEY itself but sends it only as a Bearer token, and it never applies to Vertex or Bedrock.
+func (o options) headerAPIKey() string {
+	switch {
+	case o.useBedrock:
+		return ""
+	case o.apiKey != "" || o.usesVertex():
+		return o.apiKey
+	}
+	return os.Getenv("ANTHROPIC_API_KEY")
 }
 
 // NOTE: Bedrock and Vertex stay on an older Messages API version, which goes into the body.
@@ -290,12 +302,12 @@ func (a *provider) LanguageModel(ctx context.Context, modelID string) (fantasy.L
 	clientOptions := make([]option.RequestOption, 0, 5+len(a.options.headers))
 	clientOptions = append(clientOptions, option.WithMaxRetries(0))
 
-	if a.options.apiKey != "" && !a.options.useBedrock {
+	if apiKey := a.options.headerAPIKey(); apiKey != "" {
 		// NOTE: SDK v2 WithAPIKey only sends a Bearer Authorization header, so also send x-api-key for servers that only read it.
 		clientOptions = append(
 			clientOptions,
-			option.WithAPIKey(a.options.apiKey),
-			option.WithHeader("X-Api-Key", a.options.apiKey),
+			option.WithAPIKey(apiKey),
+			option.WithHeader("X-Api-Key", apiKey),
 		)
 	}
 	if !a.options.useBedrock && a.options.baseURL != "" {
