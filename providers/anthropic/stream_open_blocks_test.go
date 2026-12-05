@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"charm.land/fantasy"
-	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -155,13 +155,13 @@ func TestStream_StopsCleanlyWithOpenToolCall(t *testing.T) {
 func TestOpenToolBlockArguments(t *testing.T) {
 	t.Parallel()
 
-	mine := anthropic.ContentBlockUnion{Type: "tool_use", ID: "toolu_1", Input: []byte(`{"path":"a.go"}`)}
-	theirs := anthropic.ContentBlockUnion{Type: "tool_use", ID: "toolu_other", Input: []byte(`{"path":"other.go"}`)}
+	mine := anthropic.BetaContentBlockUnion{Type: "tool_use", ID: "toolu_1", Input: []byte(`{"path":"a.go"}`)}
+	theirs := anthropic.BetaContentBlockUnion{Type: "tool_use", ID: "toolu_other", Input: []byte(`{"path":"other.go"}`)}
 
 	tests := []struct {
 		name    string
 		deltas  string
-		content []anthropic.ContentBlockUnion
+		content []anthropic.BetaContentBlockUnion
 		index   int64
 		want    string
 	}{
@@ -169,13 +169,13 @@ func TestOpenToolBlockArguments(t *testing.T) {
 			name:   "deltas win over the accumulator",
 			deltas: `{"path":"from-delta.go"}`,
 			// Even a matching block does not override what was streamed.
-			content: []anthropic.ContentBlockUnion{mine},
+			content: []anthropic.BetaContentBlockUnion{mine},
 			index:   0,
 			want:    `{"path":"from-delta.go"}`,
 		},
 		{
 			name:    "falls back to the block with this call's ID",
-			content: []anthropic.ContentBlockUnion{mine},
+			content: []anthropic.BetaContentBlockUnion{mine},
 			index:   0,
 			want:    `{"path":"a.go"}`,
 		},
@@ -184,13 +184,13 @@ func TestOpenToolBlockArguments(t *testing.T) {
 			// Position says yes, identity says no. Handing over another
 			// call's arguments would tell the model it asked for something
 			// it never named, which is worse than reporting none.
-			content: []anthropic.ContentBlockUnion{theirs},
+			content: []anthropic.BetaContentBlockUnion{theirs},
 			index:   0,
 			want:    `{}`,
 		},
 		{
 			name:    "index past the end",
-			content: []anthropic.ContentBlockUnion{mine},
+			content: []anthropic.BetaContentBlockUnion{mine},
 			index:   3,
 			want:    `{}`,
 		},
@@ -208,7 +208,7 @@ func TestOpenToolBlockArguments(t *testing.T) {
 		},
 		{
 			name:    "matching block with no input",
-			content: []anthropic.ContentBlockUnion{{Type: "tool_use", ID: "toolu_1"}},
+			content: []anthropic.BetaContentBlockUnion{{Type: "tool_use", ID: "toolu_1"}},
 			index:   0,
 			want:    `{}`,
 		},
@@ -222,7 +222,7 @@ func TestOpenToolBlockArguments(t *testing.T) {
 			if tt.deltas != "" {
 				block.input.WriteString(tt.deltas)
 			}
-			got := block.arguments(anthropic.Message{Content: tt.content}, tt.index)
+			got := block.arguments(anthropic.BetaMessage{Content: tt.content}, tt.index)
 			require.Equal(t, tt.want, got)
 		})
 	}

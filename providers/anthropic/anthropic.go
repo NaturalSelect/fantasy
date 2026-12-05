@@ -20,27 +20,14 @@ import (
 	"charm.land/fantasy/object"
 	"charm.land/fantasy/providers/internal/httpheaders"
 	"charm.land/fantasy/providers/internal/requestcompress"
-	"github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/bedrock"
-	"github.com/anthropics/anthropic-sdk-go/option"
-	"github.com/anthropics/anthropic-sdk-go/packages/param"
-	"github.com/anthropics/anthropic-sdk-go/vertex"
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/bedrock"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
+	"github.com/anthropics/anthropic-sdk-go/v2/packages/param"
+	"github.com/anthropics/anthropic-sdk-go/v2/vertex"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"golang.org/x/oauth2/google"
 )
-
-// betaRequestOptions converts beta flag strings into request
-// options that enable the corresponding Anthropic beta APIs.
-func betaRequestOptions(flags []string) []option.RequestOption {
-	if len(flags) == 0 {
-		return nil
-	}
-	opts := []option.RequestOption{option.WithQuery("beta", "true")}
-	for _, flag := range flags {
-		opts = append(opts, option.WithHeaderAdd("anthropic-beta", flag))
-	}
-	return opts
-}
 
 func thinkingDisplay(providerOptions *ProviderOptions, modelID string) (ThinkingDisplay, bool) {
 	if providerOptions != nil && providerOptions.ThinkingDisplay != nil && *providerOptions.ThinkingDisplay != "" {
@@ -113,33 +100,6 @@ func defaultsToOmittedOpusThinkingDisplay(model string) bool {
 	return err == nil && minor >= 7
 }
 
-// buildRequestOptions constructs the common request options shared
-// by Generate and Stream: user-agent, raw tool injection, and any
-// beta API flags.
-func buildRequestOptions(call fantasy.Call, rawTools []json.RawMessage, betaFlags []string) []option.RequestOption {
-	providerOptions := &ProviderOptions{}
-	if v, ok := call.ProviderOptions[Name]; ok {
-		providerOptions, _ = v.(*ProviderOptions)
-	}
-
-	reqOpts := callUARequestOptions(call)
-	reqOpts = append(reqOpts, callHeadersRequestOptions(call)...)
-	if len(rawTools) > 0 {
-		// Tools are injected as raw JSON rather than via params.Tools
-		// because the SDK doesn't model beta tool types (e.g. computer
-		// use). If the SDK adds validation that reads params.Tools,
-		// this will need updating.
-		reqOpts = append(reqOpts, option.WithJSONSet("tools", rawTools))
-	}
-	for k, v := range providerOptions.ExtraBody {
-		reqOpts = append(reqOpts, option.WithJSONSet(k, v))
-	}
-	if len(betaFlags) > 0 {
-		reqOpts = append(reqOpts, betaRequestOptions(betaFlags)...)
-	}
-	return reqOpts
-}
-
 const (
 	// Name is the name of the Anthropic provider.
 	Name = "anthropic"
@@ -168,6 +128,8 @@ type options struct {
 	bedrockRegion string
 
 	objectMode fantasy.ObjectMode
+
+	messageThreads bool
 }
 
 // usesVertex reports whether requests go to Vertex AI.
@@ -175,8 +137,27 @@ func (o options) usesVertex() bool {
 	return o.vertexProject != "" && o.vertexLocation != ""
 }
 
+// NOTE: Bedrock and Vertex stay on an older Messages API version, which goes into the body.
+func (o options) pinnedAPIVersion() (string, bool) {
+	switch {
+	case o.useBedrock:
+		return "bedrock-2023-05-31", true
+	case o.usesVertex():
+		return "vertex-2023-10-16", true
+	}
+	return "", false
+}
+
+// NOTE: Only the older API versions still take temperature, top_p and top_k.
+func (o options) acceptsSamplingParams() bool {
+	_, pinned := o.pinnedAPIVersion()
+	return pinned
+}
+
 type provider struct {
 	options options
+	// NOTE: Nil unless the provider continues conversations held on the server.
+	messageThreads *messageThreads
 }
 
 // Option defines a function that configures Anthropic provider options.
@@ -204,7 +185,15 @@ func New(opts ...Option) (fantasy.Provider, error) {
 		providerOptions.baseURL = cmp.Or(providerOptions.baseURL, DefaultURL)
 	}
 	providerOptions.name = cmp.Or(providerOptions.name, Name)
-	return &provider{options: providerOptions}, nil
+	if providerOptions.messageThreads && (providerOptions.useBedrock || providerOptions.usesVertex()) {
+		return nil, &fantasy.Error{Title: "invalid argument", Message: "WithMessageThreads cannot be combined with WithBedrock or WithVertex"}
+	}
+
+	p := &provider{options: providerOptions}
+	if providerOptions.messageThreads {
+		p.messageThreads = newMessageThreads()
+	}
+	return p, nil
 }
 
 // WithBaseURL sets the base URL for the Anthropic provider.
@@ -290,6 +279,13 @@ func WithObjectMode(om fantasy.ObjectMode) Option {
 	}
 }
 
+// WithMessageThreads keeps each conversation on the server for a few minutes and sends follow-ups as new messages only, which uses the message-threads-2026-08-12 beta and is not eligible for zero data retention.
+func WithMessageThreads() Option {
+	return func(o *options) {
+		o.messageThreads = true
+	}
+}
+
 func (a *provider) LanguageModel(ctx context.Context, modelID string) (fantasy.LanguageModel, error) {
 	clientOptions := make([]option.RequestOption, 0, 5+len(a.options.headers))
 	clientOptions = append(clientOptions, option.WithMaxRetries(0))
@@ -312,6 +308,9 @@ func (a *provider) LanguageModel(ctx context.Context, modelID string) (fantasy.L
 	}
 	if httpClient != nil {
 		clientOptions = append(clientOptions, option.WithHTTPClient(httpClient))
+	}
+	if version, ok := a.options.pinnedAPIVersion(); ok {
+		clientOptions = append(clientOptions, option.WithJSONSet("anthropic_version", version))
 	}
 	if a.options.usesVertex() {
 		var credentials *google.Credentials
@@ -367,6 +366,7 @@ func (a *provider) LanguageModel(ctx context.Context, modelID string) (fantasy.L
 		provider: a.options.name,
 		options:  a.options,
 		client:   anthropic.NewClient(clientOptions...),
+		threads:  a.messageThreads,
 	}, nil
 }
 
@@ -375,6 +375,7 @@ type languageModel struct {
 	modelID  string
 	client   anthropic.Client
 	options  options
+	threads  *messageThreads
 }
 
 // Model implements fantasy.LanguageModel.
@@ -387,19 +388,13 @@ func (a languageModel) Provider() string {
 	return a.provider
 }
 
-func (a languageModel) prepareParams(call fantasy.Call) (
-	params *anthropic.MessageNewParams,
-	rawTools []json.RawMessage,
-	warnings []fantasy.CallWarning,
-	betaFlags []string,
-	err error,
-) {
-	params = &anthropic.MessageNewParams{}
+func (a languageModel) prepareRequest(call fantasy.Call) (request messagesRequest, warnings []fantasy.CallWarning, err error) {
+	params := &anthropic.BetaMessageNewParams{}
 	providerOptions := &ProviderOptions{}
 	if v, ok := call.ProviderOptions[Name]; ok {
 		providerOptions, ok = v.(*ProviderOptions)
 		if !ok {
-			return nil, nil, nil, nil, &fantasy.Error{Title: "invalid argument", Message: "anthropic provider options should be *anthropic.ProviderOptions"}
+			return messagesRequest{}, nil, &fantasy.Error{Title: "invalid argument", Message: "anthropic provider options should be *anthropic.ProviderOptions"}
 		}
 	}
 	sendReasoning := true
@@ -430,90 +425,70 @@ func (a languageModel) prepareParams(call fantasy.Call) (
 		params.MaxTokens = *call.MaxOutputTokens
 	}
 
-	if call.Temperature != nil {
-		params.Temperature = param.NewOpt(*call.Temperature)
-	}
-	if call.TopK != nil {
-		params.TopK = param.NewOpt(*call.TopK)
-	}
-	if call.TopP != nil {
-		params.TopP = param.NewOpt(*call.TopP)
-	}
+	sampling := samplingParamsOf(call)
 
 	switch {
 	case providerOptions.Effort != nil:
 		effort := *providerOptions.Effort
-		params.OutputConfig = anthropic.OutputConfigParam{
-			Effort: anthropic.OutputConfigEffort(effort),
+		params.OutputConfig = anthropic.BetaOutputConfigParam{
+			Effort: anthropic.BetaOutputConfigEffort(effort),
 		}
-		adaptive := anthropic.ThinkingConfigAdaptiveParam{}
+		adaptive := anthropic.BetaThinkingConfigAdaptiveParam{}
 		if display, ok := thinkingDisplay(providerOptions, a.modelID); ok {
 			setThinkingDisplay(&adaptive, display)
 		}
 		params.Thinking.OfAdaptive = &adaptive
 	case providerOptions.Thinking != nil:
 		if providerOptions.Thinking.BudgetTokens == 0 {
-			return nil, nil, nil, nil, &fantasy.Error{Title: "no budget", Message: "thinking requires budget"}
+			return messagesRequest{}, nil, &fantasy.Error{Title: "no budget", Message: "thinking requires budget"}
 		}
 		if requiresAdaptiveThinking(a.modelID) {
-			adaptive := anthropic.ThinkingConfigAdaptiveParam{}
+			adaptive := anthropic.BetaThinkingConfigAdaptiveParam{}
 			if display, ok := thinkingDisplay(providerOptions, a.modelID); ok {
 				setThinkingDisplay(&adaptive, display)
 			}
 			params.Thinking.OfAdaptive = &adaptive
 		} else {
-			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(providerOptions.Thinking.BudgetTokens)
+			params.Thinking = anthropic.BetaThinkingConfigParamOfEnabled(providerOptions.Thinking.BudgetTokens)
 			if display, ok := thinkingDisplay(providerOptions, a.modelID); ok {
 				setThinkingDisplay(params.Thinking.OfEnabled, display)
 			}
 		}
-		if call.Temperature != nil {
-			params.Temperature = param.Opt[float64]{}
-			warnings = append(warnings, fantasy.CallWarning{
-				Type:    fantasy.CallWarningTypeUnsupportedSetting,
-				Setting: "temperature",
-				Details: "temperature is not supported when thinking is enabled",
-			})
-		}
-		if call.TopP != nil {
-			params.TopP = param.Opt[float64]{}
-			warnings = append(warnings, fantasy.CallWarning{
-				Type:    fantasy.CallWarningTypeUnsupportedSetting,
-				Setting: "TopP",
-				Details: "TopP is not supported when thinking is enabled",
-			})
-		}
-		if call.TopK != nil {
-			params.TopK = param.Opt[int64]{}
-			warnings = append(warnings, fantasy.CallWarning{
-				Type:    fantasy.CallWarningTypeUnsupportedSetting,
-				Setting: "TopK",
-				Details: "TopK is not supported when thinking is enabled",
-			})
-		}
+		warnings = append(warnings, sampling.unsupportedWarnings("when thinking is enabled")...)
+		sampling = samplingParams{}
 	case defaultsToAdaptiveThinking(a.modelID):
-		adaptive := anthropic.ThinkingConfigAdaptiveParam{}
+		adaptive := anthropic.BetaThinkingConfigAdaptiveParam{}
 		if display, ok := thinkingDisplay(providerOptions, a.modelID); ok {
 			setThinkingDisplay(&adaptive, display)
 		}
 		params.Thinking.OfAdaptive = &adaptive
 	}
 
+	if !a.options.acceptsSamplingParams() {
+		warnings = append(warnings, sampling.unsupportedWarnings("by the Anthropic API")...)
+		sampling = samplingParams{}
+	}
+
+	request = messagesRequest{params: *params, sampling: sampling}
 	if len(call.Tools) > 0 {
 		disableParallelToolUse := false
 		if providerOptions.DisableParallelToolUse != nil {
 			disableParallelToolUse = *providerOptions.DisableParallelToolUse
 		}
-		var toolChoice *anthropic.ToolChoiceUnionParam
+		var toolChoice *anthropic.BetaToolChoiceUnionParam
 		var toolWarnings []fantasy.CallWarning
-		rawTools, toolChoice, toolWarnings, betaFlags = a.toTools(call.Tools, call.ToolChoice, disableParallelToolUse)
+		var betaFlags []string
+		request.rawTools, toolChoice, toolWarnings, betaFlags = a.toTools(call.Tools, call.ToolChoice, disableParallelToolUse)
+		for _, flag := range betaFlags {
+			request.params.Betas = append(request.params.Betas, anthropic.AnthropicBeta(flag))
+		}
 		if toolChoice != nil {
-			params.ToolChoice = *toolChoice
+			request.params.ToolChoice = *toolChoice
 		}
 		warnings = append(warnings, toolWarnings...)
 	}
 
-	return params, rawTools, warnings, betaFlags, nil
+	return request, warnings, nil
 }
 
 func (a *provider) Name() string {
@@ -734,7 +709,7 @@ func anyToUserLocation(v any) *UserLocation {
 	}
 }
 
-func (a languageModel) toTools(tools []fantasy.Tool, toolChoice *fantasy.ToolChoice, disableParallelToolCalls bool) (rawTools []json.RawMessage, anthropicToolChoice *anthropic.ToolChoiceUnionParam, warnings []fantasy.CallWarning, betaFlags []string) {
+func (a languageModel) toTools(tools []fantasy.Tool, toolChoice *fantasy.ToolChoice, disableParallelToolCalls bool) (rawTools []json.RawMessage, anthropicToolChoice *anthropic.BetaToolChoiceUnionParam, warnings []fantasy.CallWarning, betaFlags []string) {
 	for _, tool := range tools {
 		if tool.GetType() == fantasy.ToolTypeFunction {
 			ft, ok := tool.(fantasy.FunctionTool)
@@ -873,8 +848,8 @@ func (a languageModel) toTools(tools []fantasy.Tool, toolChoice *fantasy.ToolCho
 
 	if toolChoice == nil {
 		if disableParallelToolCalls {
-			anthropicToolChoice = &anthropic.ToolChoiceUnionParam{
-				OfAuto: &anthropic.ToolChoiceAutoParam{
+			anthropicToolChoice = &anthropic.BetaToolChoiceUnionParam{
+				OfAuto: &anthropic.BetaToolChoiceAutoParam{
 					Type:                   "auto",
 					DisableParallelToolUse: disableParallelToolUse,
 				},
@@ -885,27 +860,27 @@ func (a languageModel) toTools(tools []fantasy.Tool, toolChoice *fantasy.ToolCho
 
 	switch *toolChoice {
 	case fantasy.ToolChoiceAuto:
-		anthropicToolChoice = &anthropic.ToolChoiceUnionParam{
-			OfAuto: &anthropic.ToolChoiceAutoParam{
+		anthropicToolChoice = &anthropic.BetaToolChoiceUnionParam{
+			OfAuto: &anthropic.BetaToolChoiceAutoParam{
 				Type:                   "auto",
 				DisableParallelToolUse: disableParallelToolUse,
 			},
 		}
 	case fantasy.ToolChoiceRequired:
-		anthropicToolChoice = &anthropic.ToolChoiceUnionParam{
-			OfAny: &anthropic.ToolChoiceAnyParam{
+		anthropicToolChoice = &anthropic.BetaToolChoiceUnionParam{
+			OfAny: &anthropic.BetaToolChoiceAnyParam{
 				Type:                   "any",
 				DisableParallelToolUse: disableParallelToolUse,
 			},
 		}
 	case fantasy.ToolChoiceNone:
-		none := anthropic.NewToolChoiceNoneParam()
-		anthropicToolChoice = &anthropic.ToolChoiceUnionParam{
+		none := anthropic.NewBetaToolChoiceNoneParam()
+		anthropicToolChoice = &anthropic.BetaToolChoiceUnionParam{
 			OfNone: &none,
 		}
 	default:
-		anthropicToolChoice = &anthropic.ToolChoiceUnionParam{
-			OfTool: &anthropic.ToolChoiceToolParam{
+		anthropicToolChoice = &anthropic.BetaToolChoiceUnionParam{
+			OfTool: &anthropic.BetaToolChoiceToolParam{
 				Type:                   "tool",
 				Name:                   string(*toolChoice),
 				DisableParallelToolUse: disableParallelToolUse,
@@ -915,9 +890,9 @@ func (a languageModel) toTools(tools []fantasy.Tool, toolChoice *fantasy.ToolCho
 	return rawTools, anthropicToolChoice, warnings, betaFlags
 }
 
-func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBlockParam, []anthropic.MessageParam, []fantasy.CallWarning) {
-	var systemBlocks []anthropic.TextBlockParam
-	var messages []anthropic.MessageParam
+func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.BetaTextBlockParam, []anthropic.BetaMessageParam, []fantasy.CallWarning) {
+	var systemBlocks []anthropic.BetaTextBlockParam
+	var messages []anthropic.BetaMessageParam
 	var warnings []fantasy.CallWarning
 
 	blocks := groupIntoBlocks(prompt)
@@ -942,18 +917,18 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 					if !ok {
 						continue
 					}
-					textBlock := anthropic.TextBlockParam{
+					textBlock := anthropic.BetaTextBlockParam{
 						Text: text.Text,
 					}
 					if cacheControl != nil {
-						textBlock.CacheControl = anthropic.NewCacheControlEphemeralParam()
+						textBlock.CacheControl = anthropic.NewBetaCacheControlEphemeralParam()
 					}
 					systemBlocks = append(systemBlocks, textBlock)
 				}
 			}
 
 		case fantasy.MessageRoleUser:
-			var anthropicContent []anthropic.ContentBlockParamUnion
+			var anthropicContent []anthropic.BetaContentBlockParamUnion
 			for _, msg := range block.Messages {
 				if msg.Role == fantasy.MessageRoleUser {
 					for i, part := range msg.Content {
@@ -968,13 +943,13 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 							if !ok {
 								continue
 							}
-							textBlock := &anthropic.TextBlockParam{
+							textBlock := &anthropic.BetaTextBlockParam{
 								Text: text.Text,
 							}
 							if cacheControl != nil {
-								textBlock.CacheControl = anthropic.NewCacheControlEphemeralParam()
+								textBlock.CacheControl = anthropic.NewBetaCacheControlEphemeralParam()
 							}
-							anthropicContent = append(anthropicContent, anthropic.ContentBlockParamUnion{
+							anthropicContent = append(anthropicContent, anthropic.BetaContentBlockParamUnion{
 								OfText: textBlock,
 							})
 						case fantasy.ContentTypeSource:
@@ -989,28 +964,28 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 							switch {
 							case strings.HasPrefix(file.MediaType, "image/"):
 								base64Encoded := base64.StdEncoding.EncodeToString(file.Data)
-								imageBlock := anthropic.NewImageBlockBase64(file.MediaType, base64Encoded)
+								imageBlock := newBase64ImageBlock(file.MediaType, base64Encoded)
 								if cacheControl != nil {
-									imageBlock.OfImage.CacheControl = anthropic.NewCacheControlEphemeralParam()
+									imageBlock.OfImage.CacheControl = anthropic.NewBetaCacheControlEphemeralParam()
 								}
 								anthropicContent = append(anthropicContent, imageBlock)
 							case file.MediaType == "application/pdf":
 								base64Encoded := base64.StdEncoding.EncodeToString(file.Data)
-								docBlock := anthropic.NewDocumentBlock(anthropic.Base64PDFSourceParam{
+								docBlock := anthropic.NewBetaDocumentBlock(anthropic.BetaBase64PDFSourceParam{
 									Data: base64Encoded,
 								})
 								docBlock.OfDocument.Title = anthropic.String(sanitizeAnthropicDocumentTitle(file.Filename))
 								if cacheControl != nil {
-									docBlock.OfDocument.CacheControl = anthropic.NewCacheControlEphemeralParam()
+									docBlock.OfDocument.CacheControl = anthropic.NewBetaCacheControlEphemeralParam()
 								}
 								anthropicContent = append(anthropicContent, docBlock)
 							case strings.HasPrefix(file.MediaType, "text/"):
-								documentBlock := anthropic.NewDocumentBlock(anthropic.PlainTextSourceParam{
+								documentBlock := anthropic.NewBetaDocumentBlock(anthropic.BetaPlainTextSourceParam{
 									Data: string(file.Data),
 								})
 								documentBlock.OfDocument.Title = anthropic.String(sanitizeAnthropicDocumentTitle(file.Filename))
 								if cacheControl != nil {
-									documentBlock.OfDocument.CacheControl = anthropic.NewCacheControlEphemeralParam()
+									documentBlock.OfDocument.CacheControl = anthropic.NewBetaCacheControlEphemeralParam()
 								}
 								anthropicContent = append(anthropicContent, documentBlock)
 							default:
@@ -1032,7 +1007,7 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 						if !ok {
 							continue
 						}
-						toolResultBlock := anthropic.ToolResultBlockParam{
+						toolResultBlock := anthropic.BetaToolResultBlockParam{
 							ToolUseID: result.ToolCallID,
 						}
 						switch result.Output.GetType() {
@@ -1041,9 +1016,9 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 							if !ok {
 								continue
 							}
-							toolResultBlock.Content = []anthropic.ToolResultBlockParamContentUnion{
+							toolResultBlock.Content = []anthropic.BetaToolResultBlockParamContentUnion{
 								{
-									OfText: &anthropic.TextBlockParam{
+									OfText: &anthropic.BetaTextBlockParam{
 										Text: content.Text,
 									},
 								},
@@ -1053,14 +1028,14 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 							if !ok {
 								continue
 							}
-							contentBlocks := []anthropic.ToolResultBlockParamContentUnion{
+							contentBlocks := []anthropic.BetaToolResultBlockParamContentUnion{
 								{
-									OfImage: anthropic.NewImageBlockBase64(content.MediaType, content.Data).OfImage,
+									OfImage: newBase64ImageBlock(content.MediaType, content.Data).OfImage,
 								},
 							}
 							if content.Text != "" {
-								contentBlocks = append(contentBlocks, anthropic.ToolResultBlockParamContentUnion{
-									OfText: &anthropic.TextBlockParam{
+								contentBlocks = append(contentBlocks, anthropic.BetaToolResultBlockParamContentUnion{
+									OfText: &anthropic.BetaTextBlockParam{
 										Text: content.Text,
 									},
 								})
@@ -1071,9 +1046,9 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 							if !ok {
 								continue
 							}
-							toolResultBlock.Content = []anthropic.ToolResultBlockParamContentUnion{
+							toolResultBlock.Content = []anthropic.BetaToolResultBlockParamContentUnion{
 								{
-									OfText: &anthropic.TextBlockParam{
+									OfText: &anthropic.BetaTextBlockParam{
 										Text: content.Error.Error(),
 									},
 								},
@@ -1081,9 +1056,9 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 							toolResultBlock.IsError = param.NewOpt(true)
 						}
 						if cacheControl != nil {
-							toolResultBlock.CacheControl = anthropic.NewCacheControlEphemeralParam()
+							toolResultBlock.CacheControl = anthropic.NewBetaCacheControlEphemeralParam()
 						}
-						anthropicContent = append(anthropicContent, anthropic.ContentBlockParamUnion{
+						anthropicContent = append(anthropicContent, anthropic.BetaContentBlockParamUnion{
 							OfToolResult: &toolResultBlock,
 						})
 					}
@@ -1096,9 +1071,9 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 				})
 				continue
 			}
-			messages = append(messages, anthropic.NewUserMessage(anthropicContent...))
+			messages = append(messages, anthropic.NewBetaUserMessage(anthropicContent...))
 		case fantasy.MessageRoleAssistant:
-			var anthropicContent []anthropic.ContentBlockParamUnion
+			var anthropicContent []anthropic.BetaContentBlockParamUnion
 			for _, msg := range block.Messages {
 				for i, part := range msg.Content {
 					isLastPart := i == len(msg.Content)-1
@@ -1112,13 +1087,13 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 						if !ok {
 							continue
 						}
-						textBlock := &anthropic.TextBlockParam{
+						textBlock := &anthropic.BetaTextBlockParam{
 							Text: text.Text,
 						}
 						if cacheControl != nil {
-							textBlock.CacheControl = anthropic.NewCacheControlEphemeralParam()
+							textBlock.CacheControl = anthropic.NewBetaCacheControlEphemeralParam()
 						}
-						anthropicContent = append(anthropicContent, anthropic.ContentBlockParamUnion{
+						anthropicContent = append(anthropicContent, anthropic.BetaContentBlockParamUnion{
 							OfText: textBlock,
 						})
 					case fantasy.ContentTypeReasoning:
@@ -1143,9 +1118,9 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 						}
 
 						if reasoningMetadata.Signature != "" {
-							anthropicContent = append(anthropicContent, anthropic.NewThinkingBlock(reasoningMetadata.Signature, reasoning.Text))
+							anthropicContent = append(anthropicContent, anthropic.NewBetaThinkingBlock(reasoningMetadata.Signature, reasoning.Text))
 						} else if reasoningMetadata.RedactedData != "" {
-							anthropicContent = append(anthropicContent, anthropic.NewRedactedThinkingBlock(reasoningMetadata.RedactedData))
+							anthropicContent = append(anthropicContent, anthropic.NewBetaRedactedThinkingBlock(reasoningMetadata.RedactedData))
 						} else {
 							warnings = append(warnings, fantasy.CallWarning{
 								Type:    fantasy.CallWarningTypeOther,
@@ -1165,10 +1140,10 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 							if warning != nil {
 								warnings = append(warnings, *warning)
 							}
-							anthropicContent = append(anthropicContent, anthropic.ContentBlockParamUnion{
-								OfServerToolUse: &anthropic.ServerToolUseBlockParam{
+							anthropicContent = append(anthropicContent, anthropic.BetaContentBlockParamUnion{
+								OfServerToolUse: &anthropic.BetaServerToolUseBlockParam{
 									ID:    toolCall.ToolCallID,
-									Name:  anthropic.ServerToolUseBlockParamName(toolCall.ToolName),
+									Name:  anthropic.BetaServerToolUseBlockParamName(toolCall.ToolName),
 									Input: inputAny,
 								},
 							})
@@ -1178,9 +1153,9 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 						if warning != nil {
 							warnings = append(warnings, *warning)
 						}
-						toolUseBlock := anthropic.NewToolUseBlock(toolCall.ToolCallID, inputMap, toolCall.ToolName)
+						toolUseBlock := anthropic.NewBetaToolUseBlock(toolCall.ToolCallID, inputMap, toolCall.ToolName)
 						if cacheControl != nil {
-							toolUseBlock.OfToolUse.CacheControl = anthropic.NewCacheControlEphemeralParam()
+							toolUseBlock.OfToolUse.CacheControl = anthropic.NewBetaCacheControlEphemeralParam()
 						}
 						anthropicContent = append(anthropicContent, toolUseBlock)
 					case fantasy.ContentTypeToolResult:
@@ -1214,13 +1189,15 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.TextBl
 				})
 				continue
 			}
-			messages = append(messages, anthropic.NewAssistantMessage(anthropicContent...))
+			messages = append(messages, anthropic.BetaMessageParam{
+				OfAssistant: &anthropic.BetaAssistantMessageParam{Content: anthropicContent},
+			})
 		}
 	}
 	return systemBlocks, messages, warnings
 }
 
-func hasVisibleUserContent(content []anthropic.ContentBlockParamUnion) bool {
+func hasVisibleUserContent(content []anthropic.BetaContentBlockParamUnion) bool {
 	for _, block := range content {
 		if block.OfText != nil || block.OfImage != nil || block.OfDocument != nil || block.OfToolResult != nil {
 			return true
@@ -1229,7 +1206,7 @@ func hasVisibleUserContent(content []anthropic.ContentBlockParamUnion) bool {
 	return false
 }
 
-func hasVisibleAssistantContent(content []anthropic.ContentBlockParamUnion) bool {
+func hasVisibleAssistantContent(content []anthropic.BetaContentBlockParamUnion) bool {
 	for _, block := range content {
 		if block.OfText != nil || block.OfToolUse != nil || block.OfServerToolUse != nil || block.OfWebSearchToolResult != nil {
 			return true
@@ -1290,15 +1267,22 @@ func decodeToolCallInputAny(toolCall fantasy.ToolCallPart) (any, *fantasy.CallWa
 	return inputAny, nil
 }
 
+func newBase64ImageBlock(mediaType, encodedData string) anthropic.BetaContentBlockParamUnion {
+	return anthropic.NewBetaImageBlock(anthropic.BetaBase64ImageSourceParam{
+		Data:      encodedData,
+		MediaType: anthropic.BetaBase64ImageSourceMediaType(mediaType),
+	})
+}
+
 // buildWebSearchToolResultBlock constructs an Anthropic
 // web_search_tool_result content block from structured metadata.
-func buildWebSearchToolResultBlock(toolCallID string, searchMeta *WebSearchResultMetadata) anthropic.ContentBlockParamUnion {
-	var content anthropic.WebSearchToolResultBlockParamContentUnion
+func buildWebSearchToolResultBlock(toolCallID string, searchMeta *WebSearchResultMetadata) anthropic.BetaContentBlockParamUnion {
+	var content anthropic.BetaWebSearchToolResultBlockParamContentUnion
 	switch {
 	case searchMeta != nil && len(searchMeta.Results) > 0:
-		resultBlocks := make([]anthropic.WebSearchResultBlockParam, 0, len(searchMeta.Results))
+		resultBlocks := make([]anthropic.BetaWebSearchResultBlockParam, 0, len(searchMeta.Results))
 		for _, r := range searchMeta.Results {
-			block := anthropic.WebSearchResultBlockParam{
+			block := anthropic.BetaWebSearchResultBlockParam{
 				URL:              r.URL,
 				Title:            r.Title,
 				EncryptedContent: r.EncryptedContent,
@@ -1308,20 +1292,22 @@ func buildWebSearchToolResultBlock(toolCallID string, searchMeta *WebSearchResul
 			}
 			resultBlocks = append(resultBlocks, block)
 		}
-		content = anthropic.WebSearchToolResultBlockParamContentUnion{
-			OfWebSearchToolResultBlockItem: resultBlocks,
+		content = anthropic.BetaWebSearchToolResultBlockParamContentUnion{
+			OfResultBlock: resultBlocks,
 		}
 	case searchMeta != nil && searchMeta.ErrorCode != "":
-		content = anthropic.NewWebSearchToolRequestError(
-			anthropic.WebSearchToolResultErrorCode(searchMeta.ErrorCode),
-		)
+		content = anthropic.BetaWebSearchToolResultBlockParamContentUnion{
+			OfError: &anthropic.BetaWebSearchToolRequestErrorObjectParam{
+				ErrorCode: anthropic.BetaWebSearchToolResultErrorCode(searchMeta.ErrorCode),
+			},
+		}
 	default:
-		content = anthropic.WebSearchToolResultBlockParamContentUnion{
-			OfWebSearchToolResultBlockItem: []anthropic.WebSearchResultBlockParam{},
+		content = anthropic.BetaWebSearchToolResultBlockParamContentUnion{
+			OfResultBlock: []anthropic.BetaWebSearchResultBlockParam{},
 		}
 	}
-	return anthropic.ContentBlockParamUnion{
-		OfWebSearchToolResult: &anthropic.WebSearchToolResultBlockParam{
+	return anthropic.BetaContentBlockParamUnion{
+		OfWebSearchToolResult: &anthropic.BetaWebSearchToolResultBlockParam{
 			ToolUseID: toolCallID,
 			Content:   content,
 		},
@@ -1348,13 +1334,12 @@ func mapFinishReason(finishReason string) fantasy.FinishReason {
 
 // Generate implements fantasy.LanguageModel.
 func (a languageModel) Generate(ctx context.Context, call fantasy.Call) (*fantasy.Response, error) {
-	params, rawTools, warnings, betaFlags, err := a.prepareParams(call)
+	request, warnings, err := a.prepareRequest(call)
 	if err != nil {
 		return nil, err
 	}
-	reqOpts := buildRequestOptions(call, rawTools, betaFlags)
 
-	response, err := a.client.Messages.New(ctx, *params, reqOpts...)
+	response, err := a.createMessage(ctx, call, request)
 	if err != nil {
 		return nil, toProviderErr(err)
 	}
@@ -1366,7 +1351,7 @@ func (a languageModel) Generate(ctx context.Context, call fantasy.Call) (*fantas
 	for _, block := range response.Content {
 		switch block.Type {
 		case "text":
-			text, ok := block.AsAny().(anthropic.TextBlock)
+			text, ok := block.AsAny().(anthropic.BetaTextBlock)
 			if !ok {
 				continue
 			}
@@ -1374,7 +1359,7 @@ func (a languageModel) Generate(ctx context.Context, call fantasy.Call) (*fantas
 				Text: text.Text,
 			})
 		case "thinking":
-			reasoning, ok := block.AsAny().(anthropic.ThinkingBlock)
+			reasoning, ok := block.AsAny().(anthropic.BetaThinkingBlock)
 			if !ok {
 				continue
 			}
@@ -1387,7 +1372,7 @@ func (a languageModel) Generate(ctx context.Context, call fantasy.Call) (*fantas
 				},
 			})
 		case "redacted_thinking":
-			reasoning, ok := block.AsAny().(anthropic.RedactedThinkingBlock)
+			reasoning, ok := block.AsAny().(anthropic.BetaRedactedThinkingBlock)
 			if !ok {
 				continue
 			}
@@ -1400,18 +1385,18 @@ func (a languageModel) Generate(ctx context.Context, call fantasy.Call) (*fantas
 				},
 			})
 		case "tool_use":
-			toolUse, ok := block.AsAny().(anthropic.ToolUseBlock)
+			toolUse, ok := block.AsAny().(anthropic.BetaToolUseBlock)
 			if !ok {
 				continue
 			}
 			content = append(content, fantasy.ToolCallContent{
 				ToolCallID:       toolUse.ID,
 				ToolName:         toolUse.Name,
-				Input:            string(toolUse.Input),
+				Input:            toolUse.JSON.Input.Raw(),
 				ProviderExecuted: false,
 			})
 		case "server_tool_use":
-			serverToolUse, ok := block.AsAny().(anthropic.ServerToolUseBlock)
+			serverToolUse, ok := block.AsAny().(anthropic.BetaServerToolUseBlock)
 			if !ok {
 				continue
 			}
@@ -1426,7 +1411,7 @@ func (a languageModel) Generate(ctx context.Context, call fantasy.Call) (*fantas
 				ProviderExecuted: true,
 			})
 		case "web_search_tool_result":
-			webSearchResult, ok := block.AsAny().(anthropic.WebSearchToolResultBlock)
+			webSearchResult, ok := block.AsAny().(anthropic.BetaWebSearchToolResultBlock)
 			if !ok {
 				continue
 			}
@@ -1437,7 +1422,7 @@ func (a languageModel) Generate(ctx context.Context, call fantasy.Call) (*fantas
 				ToolName:         "web_search",
 				ProviderExecuted: true,
 			}
-			if items := webSearchResult.Content.OfWebSearchResultBlockArray; len(items) > 0 {
+			if items := webSearchResult.Content.OfBetaWebSearchResultBlockArray; len(items) > 0 {
 				var metadataResults []WebSearchResultItem
 				for _, item := range items {
 					content = append(content, fantasy.SourceContent{
@@ -1486,15 +1471,13 @@ func (a languageModel) Generate(ctx context.Context, call fantasy.Call) (*fantas
 
 // Stream implements fantasy.LanguageModel.
 func (a languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
-	params, rawTools, warnings, betaFlags, err := a.prepareParams(call)
+	request, warnings, err := a.prepareRequest(call)
 	if err != nil {
 		return nil, err
 	}
 
-	reqOpts := buildRequestOptions(call, rawTools, betaFlags)
-
-	stream := a.client.Messages.NewStreaming(ctx, *params, reqOpts...)
-	acc := anthropic.Message{}
+	stream, recordThread := a.openMessageStream(ctx, call, request)
+	acc := anthropic.BetaMessage{}
 	return func(yield func(fantasy.StreamPart) bool) {
 		var receivedAt time.Time
 		emit := yield
@@ -1626,7 +1609,7 @@ func (a languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.S
 					// themselves remain correctly populated from content_block_start.
 					var metadataResults []WebSearchResultItem
 					var providerMeta fantasy.ProviderMetadata
-					if items := contentBlock.Content.OfWebSearchResultBlockArray; len(items) > 0 {
+					if items := contentBlock.Content.OfBetaWebSearchResultBlockArray; len(items) > 0 {
 						for _, item := range items {
 							if !yield(fantasy.StreamPart{
 								Type:       fantasy.StreamPartTypeSource,
@@ -1751,6 +1734,9 @@ func (a languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.S
 			return
 		}
 
+		// NOTE: The server holds the thread from message_stop on, whether or not the consumer reads further.
+		recordThread(acc)
+
 		// A turn stopped at max_tokens sends no content_block_stop for the
 		// block it was writing. Emit what is still open, truncated arguments
 		// and all, so the call is reported invalid rather than dropped.
@@ -1789,7 +1775,7 @@ type openToolBlock struct {
 
 // close emits the end-of-input and tool call parts for the block. It reports
 // whether the consumer wants more parts.
-func (o *openToolBlock) close(acc anthropic.Message, index int64, yield func(fantasy.StreamPart) bool) bool {
+func (o *openToolBlock) close(acc anthropic.BetaMessage, index int64, yield func(fantasy.StreamPart) bool) bool {
 	if !yield(fantasy.StreamPart{
 		Type:             fantasy.StreamPartTypeToolInputEnd,
 		ID:               o.id,
@@ -1809,7 +1795,7 @@ func (o *openToolBlock) close(acc anthropic.Message, index int64, yield func(fan
 // arguments returns the call's arguments as JSON text. Deltas win; a block
 // with no deltas falls back to the accumulator, then to an empty object so a
 // no-argument call is still valid JSON.
-func (o *openToolBlock) arguments(acc anthropic.Message, index int64) string {
+func (o *openToolBlock) arguments(acc anthropic.BetaMessage, index int64) string {
 	if o.input.Len() > 0 {
 		return o.input.String()
 	}

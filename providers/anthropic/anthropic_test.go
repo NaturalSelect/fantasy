@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"charm.land/fantasy"
-	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,7 +33,7 @@ func TestDecodeToolCallInputPreservesNumbers(t *testing.T) {
 	// decides how each value is written to the request body.
 	inputMap, warning := decodeToolCallInputMap(toolCall)
 	require.Nil(t, warning)
-	raw, err := json.Marshal(anthropic.ToolUseBlockParam{ID: "call_1", Name: "echo", Input: inputMap})
+	raw, err := json.Marshal(anthropic.BetaToolUseBlockParam{ID: "call_1", Name: "echo", Input: inputMap})
 	require.NoError(t, err)
 	var block struct {
 		Input json.RawMessage `json:"input"`
@@ -44,7 +44,7 @@ func TestDecodeToolCallInputPreservesNumbers(t *testing.T) {
 
 	inputAny, warning := decodeToolCallInputAny(toolCall)
 	require.Nil(t, warning)
-	raw, err = json.Marshal(anthropic.ServerToolUseBlockParam{ID: "call_1", Name: "web_search", Input: inputAny})
+	raw, err = json.Marshal(anthropic.BetaServerToolUseBlockParam{ID: "call_1", Name: "web_search", Input: inputAny})
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(raw, &block))
 	require.JSONEq(t, input, string(block.Input))
@@ -235,8 +235,8 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 2, "user + assistant — assistant must be preserved so tool_result can pair")
-		assistant := messages[1]
-		require.Equal(t, anthropic.MessageParamRoleAssistant, assistant.Role)
+		assistant := messages[1].OfAssistant
+		require.NotNil(t, assistant)
 		require.Len(t, assistant.Content, 1)
 		toolUse := assistant.Content[0].OfToolUse
 		require.NotNil(t, toolUse, "tool_use block should be emitted even when input is malformed")
@@ -279,8 +279,8 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 		require.Empty(t, systemBlocks)
 		require.Empty(t, warnings, "empty input is a valid round-trip; no warning")
 		require.Len(t, messages, 2)
-		require.Equal(t, anthropic.MessageParamRoleAssistant, messages[1].Role)
-		toolUse := messages[1].Content[0].OfToolUse
+		require.NotNil(t, messages[1].OfAssistant)
+		toolUse := messages[1].OfAssistant.Content[0].OfToolUse
 		require.NotNil(t, toolUse)
 		require.Equal(t, "call_empty", toolUse.ID)
 		require.Equal(t, "ping", toolUse.Name)
@@ -361,10 +361,10 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
-		require.Len(t, messages[0].Content, 1)
-		require.NotNil(t, messages[0].Content[0].OfDocument)
-		require.Equal(t, "quarterly report v1 pdf", messages[0].Content[0].OfDocument.Title.Value)
-		require.True(t, messages[0].Content[0].OfDocument.Title.Valid())
+		require.Len(t, messages[0].OfUser.Content, 1)
+		require.NotNil(t, messages[0].OfUser.Content[0].OfDocument)
+		require.Equal(t, "quarterly report v1 pdf", messages[0].OfUser.Content[0].OfDocument.Title.Value)
+		require.True(t, messages[0].OfUser.Content[0].OfDocument.Title.Valid())
 		require.Empty(t, warnings)
 	})
 
@@ -387,10 +387,10 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
-		require.Len(t, messages[0].Content, 1)
-		require.NotNil(t, messages[0].Content[0].OfDocument)
-		require.Equal(t, "Document", messages[0].Content[0].OfDocument.Title.Value)
-		require.True(t, messages[0].Content[0].OfDocument.Title.Valid())
+		require.Len(t, messages[0].OfUser.Content, 1)
+		require.NotNil(t, messages[0].OfUser.Content[0].OfDocument)
+		require.Equal(t, "Document", messages[0].OfUser.Content[0].OfDocument.Title.Value)
+		require.True(t, messages[0].OfUser.Content[0].OfDocument.Title.Valid())
 		require.Empty(t, warnings)
 	})
 
@@ -414,10 +414,10 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
-		require.Len(t, messages[0].Content, 1)
-		require.NotNil(t, messages[0].Content[0].OfDocument)
-		require.Equal(t, "notes v1 md", messages[0].Content[0].OfDocument.Title.Value)
-		require.True(t, messages[0].Content[0].OfDocument.Title.Valid())
+		require.Len(t, messages[0].OfUser.Content, 1)
+		require.NotNil(t, messages[0].OfUser.Content[0].OfDocument)
+		require.Equal(t, "notes v1 md", messages[0].OfUser.Content[0].OfDocument.Title.Value)
+		require.True(t, messages[0].OfUser.Content[0].OfDocument.Title.Valid())
 		require.Empty(t, warnings)
 	})
 
@@ -440,10 +440,10 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
-		require.Len(t, messages[0].Content, 1)
-		require.NotNil(t, messages[0].Content[0].OfDocument)
-		require.Equal(t, "Document", messages[0].Content[0].OfDocument.Title.Value)
-		require.True(t, messages[0].Content[0].OfDocument.Title.Valid())
+		require.Len(t, messages[0].OfUser.Content, 1)
+		require.NotNil(t, messages[0].OfUser.Content[0].OfDocument)
+		require.Equal(t, "Document", messages[0].OfUser.Content[0].OfDocument.Title.Value)
+		require.True(t, messages[0].OfUser.Content[0].OfDocument.Title.Valid())
 		require.Empty(t, warnings)
 	})
 
@@ -1370,7 +1370,7 @@ func TestToPrompt_WebSearchProviderExecutedErrorRoundTrip(t *testing.T) {
 	require.Empty(t, warnings)
 	require.Len(t, messages, 2)
 
-	assistantMsg := messages[1]
+	assistantMsg := messages[1].OfAssistant
 	require.Len(t, assistantMsg.Content, 3)
 	require.NotNil(t, assistantMsg.Content[0].OfServerToolUse)
 	require.Equal(t, "srvtoolu_err", assistantMsg.Content[0].OfServerToolUse.ID)
@@ -1378,12 +1378,12 @@ func TestToPrompt_WebSearchProviderExecutedErrorRoundTrip(t *testing.T) {
 	webResult := assistantMsg.Content[1]
 	require.NotNil(t, webResult.OfWebSearchToolResult)
 	require.Equal(t, "srvtoolu_err", webResult.OfWebSearchToolResult.ToolUseID)
-	require.Nil(t, webResult.OfWebSearchToolResult.Content.OfWebSearchToolResultBlockItem)
-	require.NotNil(t, webResult.OfWebSearchToolResult.Content.OfRequestWebSearchToolResultError)
+	require.Nil(t, webResult.OfWebSearchToolResult.Content.OfResultBlock)
+	require.NotNil(t, webResult.OfWebSearchToolResult.Content.OfError)
 	require.Equal(
 		t,
-		anthropic.WebSearchToolResultErrorCodeMaxUsesExceeded,
-		webResult.OfWebSearchToolResult.Content.OfRequestWebSearchToolResultError.ErrorCode,
+		anthropic.BetaWebSearchToolResultErrorCodeMaxUsesExceeded,
+		webResult.OfWebSearchToolResult.Content.OfError.ErrorCode,
 	)
 
 	require.NotNil(t, assistantMsg.Content[2].OfText)
@@ -1449,7 +1449,7 @@ func TestToPrompt_WebSearchProviderExecutedToolResults(t *testing.T) {
 	// We should have a user message and an assistant message.
 	require.Len(t, messages, 2, "expected user + assistant messages")
 
-	assistantMsg := messages[1]
+	assistantMsg := messages[1].OfAssistant
 	require.Len(t, assistantMsg.Content, 3,
 		"expected server_tool_use + web_search_tool_result + text")
 
@@ -1458,7 +1458,7 @@ func TestToPrompt_WebSearchProviderExecutedToolResults(t *testing.T) {
 	require.NotNil(t, serverToolUse.OfServerToolUse,
 		"first block should be a server_tool_use")
 	require.Equal(t, "srvtoolu_01", serverToolUse.OfServerToolUse.ID)
-	require.Equal(t, anthropic.ServerToolUseBlockParamName("web_search"),
+	require.Equal(t, anthropic.BetaServerToolUseBlockParamName("web_search"),
 		serverToolUse.OfServerToolUse.Name)
 
 	// Second content block: reconstructed web_search_tool_result with
@@ -1468,7 +1468,7 @@ func TestToPrompt_WebSearchProviderExecutedToolResults(t *testing.T) {
 		"second block should be a web_search_tool_result")
 	require.Equal(t, "srvtoolu_01", webResult.OfWebSearchToolResult.ToolUseID)
 
-	results := webResult.OfWebSearchToolResult.Content.OfWebSearchToolResultBlockItem
+	results := webResult.OfWebSearchToolResult.Content.OfResultBlock
 	require.Len(t, results, 2)
 	require.Equal(t, "https://example.com/ai-news", results[0].URL)
 	require.Equal(t, "Latest AI News", results[0].Title)

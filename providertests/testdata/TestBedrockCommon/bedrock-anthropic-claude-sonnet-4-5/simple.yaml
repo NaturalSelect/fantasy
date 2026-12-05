@@ -16,7 +16,7 @@ interactions:
       - application/json
       User-Agent:
       - Charm-Fantasy/0.12.2 (https://charm.land/fantasy)
-    url: https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/invoke
+    url: https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-sonnet-4-5-20250929-v1:0/invoke
     method: POST
   response:
     proto: HTTP/2.0

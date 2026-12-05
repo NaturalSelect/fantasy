@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"charm.land/fantasy"
-	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 )
 
 func TestToProviderErr_WrapsUnexpectedEOF(t *testing.T) {

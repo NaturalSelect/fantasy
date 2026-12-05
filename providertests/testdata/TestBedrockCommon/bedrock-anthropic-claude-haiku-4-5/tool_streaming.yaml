@@ -16,7 +16,7 @@ interactions:
       - application/json
       User-Agent:
       - Charm-Fantasy/0.12.2 (https://charm.land/fantasy)
-    url: https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-haiku-4-5-20251001-v1%3A0/invoke-with-response-stream
+    url: https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-haiku-4-5-20251001-v1:0/invoke-with-response-stream
     method: POST
   response:
     proto: HTTP/2.0
@@ -107,7 +107,7 @@ interactions:
       - application/json
       User-Agent:
       - Charm-Fantasy/0.12.2 (https://charm.land/fantasy)
-    url: https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-haiku-4-5-20251001-v1%3A0/invoke-with-response-stream
+    url: https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-haiku-4-5-20251001-v1:0/invoke-with-response-stream
     method: POST
   response:
     proto: HTTP/2.0

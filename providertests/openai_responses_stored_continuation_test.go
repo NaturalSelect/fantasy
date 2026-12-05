@@ -16,14 +16,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// responsesBodyRecorder keeps the JSON body of every POST to the responses endpoint.
-type responsesBodyRecorder struct {
+// requestBodyRecorder keeps the JSON body of every POST to the endpoint whose path ends with pathSuffix.
+type requestBodyRecorder struct {
+	pathSuffix string
+
 	mu     sync.Mutex
 	bodies []map[string]any
 }
 
-func (r *responsesBodyRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/responses") && req.Body != nil {
+func (r *requestBodyRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, r.pathSuffix) && req.Body != nil {
 		data, err := io.ReadAll(req.Body)
 		if err != nil {
 			return nil, err
@@ -41,7 +43,7 @@ func (r *responsesBodyRecorder) RoundTrip(req *http.Request) (*http.Response, er
 	return http.DefaultTransport.RoundTrip(req)
 }
 
-func (r *responsesBodyRecorder) recorded() []map[string]any {
+func (r *requestBodyRecorder) recorded() []map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]map[string]any(nil), r.bodies...)
@@ -54,7 +56,7 @@ func TestOpenAIResponsesStoredContinuationLive(t *testing.T) {
 		t.Skip("FANTASY_OPENAI_API_KEY is not set")
 	}
 
-	recorder := &responsesBodyRecorder{}
+	recorder := &requestBodyRecorder{pathSuffix: "/responses"}
 	provider, err := openai.New(
 		openai.WithAPIKey(apiKey),
 		openai.WithHTTPClient(&http.Client{Transport: recorder}),

@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	charm.land/x/vcr v0.1.1
 	cloud.google.com/go/auth v0.24.4
-	github.com/anthropics/anthropic-sdk-go v1.84.0
+	github.com/anthropics/anthropic-sdk-go/v2 v2.18.0
 	github.com/ardanlabs/kronk v1.33.3
 	github.com/aws/aws-sdk-go-v2 v1.48.0
 	github.com/aws/aws-sdk-go-v2/config v1.33.21
