@@ -1,6 +1,6 @@
 module charm.land/fantasy/examples
 
-go 1.27.4
+go 1.27.5
 
 replace charm.land/fantasy => ../
 
