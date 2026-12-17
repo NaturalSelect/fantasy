@@ -548,7 +548,7 @@ func toGooglePrompt(prompt fantasy.Prompt, isVertexAI bool) (*genai.Content, []*
 						Text: text.Text,
 					}
 					if currentReasoningMetadata != nil {
-						geminiPart.ThoughtSignature = []byte(currentReasoningMetadata.Signature)
+						geminiPart.ThoughtSignature = decodeThoughtSignature(currentReasoningMetadata.Signature)
 						currentReasoningMetadata = nil
 					}
 					parts = append(parts, geminiPart)
@@ -576,7 +576,7 @@ func toGooglePrompt(prompt fantasy.Prompt, isVertexAI bool) (*genai.Content, []*
 						geminiPart.FunctionCall.ID = ""
 					}
 					if currentReasoningMetadata != nil {
-						geminiPart.ThoughtSignature = []byte(currentReasoningMetadata.Signature)
+						geminiPart.ThoughtSignature = decodeThoughtSignature(currentReasoningMetadata.Signature)
 						currentReasoningMetadata = nil
 					}
 					parts = append(parts, geminiPart)
@@ -866,7 +866,7 @@ func (g *languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.
 								if isActiveReasoning {
 									isActiveReasoning = false
 									metadata := &ReasoningMetadata{
-										Signature: string(part.ThoughtSignature),
+										Signature: encodeThoughtSignature(part.ThoughtSignature),
 									}
 									if !yield(fantasy.StreamPart{
 										Type: fantasy.StreamPartTypeReasoningEnd,
@@ -879,7 +879,7 @@ func (g *languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.
 									}
 								} else if part.ThoughtSignature != nil {
 									metadata := &ReasoningMetadata{
-										Signature: string(part.ThoughtSignature),
+										Signature: encodeThoughtSignature(part.ThoughtSignature),
 									}
 
 									if !yield(fantasy.StreamPart{
@@ -925,7 +925,7 @@ func (g *languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.
 						if isActiveReasoning {
 							isActiveReasoning = false
 							metadata := &ReasoningMetadata{
-								Signature: string(part.ThoughtSignature),
+								Signature: encodeThoughtSignature(part.ThoughtSignature),
 								ToolID:    toolCallID,
 							}
 							if !yield(fantasy.StreamPart{
@@ -939,7 +939,7 @@ func (g *languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.
 							}
 						} else if part.ThoughtSignature != nil {
 							metadata := &ReasoningMetadata{
-								Signature: string(part.ThoughtSignature),
+								Signature: encodeThoughtSignature(part.ThoughtSignature),
 								ToolID:    toolCallID,
 							}
 
@@ -1507,7 +1507,7 @@ func (g languageModel) mapResponse(response *genai.GenerateContentResponse, warn
 				reasoningContent := fantasy.ReasoningContent{Text: part.Text}
 				if part.ThoughtSignature != nil {
 					metadata := &ReasoningMetadata{
-						Signature: string(part.ThoughtSignature),
+						Signature: encodeThoughtSignature(part.ThoughtSignature),
 					}
 					reasoningContent.ProviderMetadata = fantasy.ProviderMetadata{
 						Name: metadata,
@@ -1518,7 +1518,7 @@ func (g languageModel) mapResponse(response *genai.GenerateContentResponse, warn
 				foundReasoning := false
 				if part.ThoughtSignature != nil {
 					metadata := &ReasoningMetadata{
-						Signature: string(part.ThoughtSignature),
+						Signature: encodeThoughtSignature(part.ThoughtSignature),
 					}
 					// find the last reasoning content and add the signature
 					for i := len(content) - 1; i >= 0; i-- {
@@ -1558,7 +1558,7 @@ func (g languageModel) mapResponse(response *genai.GenerateContentResponse, warn
 			foundReasoning := false
 			if part.ThoughtSignature != nil {
 				metadata := &ReasoningMetadata{
-					Signature: string(part.ThoughtSignature),
+					Signature: encodeThoughtSignature(part.ThoughtSignature),
 					ToolID:    toolCallID,
 				}
 				// find the last reasoning content and add the signature
@@ -1610,6 +1610,24 @@ func (g languageModel) mapResponse(response *genai.GenerateContentResponse, warn
 		FinishReason: finishReason,
 		Warnings:     warnings,
 	}, nil
+}
+
+// encodeThoughtSignature returns a thought signature in the form stored in
+// [ReasoningMetadata]. Signatures are arbitrary bytes, so they are
+// base64-encoded to survive JSON, which replaces invalid UTF-8.
+func encodeThoughtSignature(signature []byte) string {
+	return base64.StdEncoding.EncodeToString(signature)
+}
+
+// decodeThoughtSignature reverses [encodeThoughtSignature]. It returns nil,
+// which omits the signature from the request, when the signature is empty or is
+// not valid base64. The API rejects a request with a damaged signature.
+func decodeThoughtSignature(signature string) []byte {
+	decoded, err := base64.StdEncoding.DecodeString(signature)
+	if err != nil || len(decoded) == 0 {
+		return nil
+	}
+	return decoded
 }
 
 // GetReasoningMetadata extracts reasoning metadata from provider options for google models.
