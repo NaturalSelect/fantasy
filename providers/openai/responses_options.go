@@ -111,6 +111,17 @@ type ResponsesReasoningMetadata struct {
 	// item. Only finalized encrypted content is replayed inline. Streaming
 	// placeholders and metadata persisted before this field existed are not.
 	Finalized bool `json:"finalized,omitempty"`
+	// Content holds raw reasoning text parts. Some providers, such as Mistral,
+	// return reasoning as content parts instead of a summary.
+	Content []string `json:"content,omitempty"`
+}
+
+// Text joins the summary and raw reasoning parts into the visible thinking text.
+func (m *ResponsesReasoningMetadata) Text() string {
+	parts := make([]string, 0, len(m.Summary)+len(m.Content))
+	parts = append(parts, m.Summary...)
+	parts = append(parts, m.Content...)
+	return strings.Join(parts, "\n")
 }
 
 // Options implements the ProviderOptions interface.

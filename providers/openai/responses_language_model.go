@@ -895,7 +895,7 @@ func (o responsesLanguageModel) Generate(ctx context.Context, call fantasy.Call)
 				metadata.EncryptedContent = &outputItem.EncryptedContent
 			}
 
-			if len(outputItem.Summary) == 0 && metadata.EncryptedContent == nil {
+			if len(outputItem.Summary) == 0 && len(outputItem.Content) == 0 && metadata.EncryptedContent == nil {
 				continue
 			}
 
@@ -904,9 +904,12 @@ func (o responsesLanguageModel) Generate(ctx context.Context, call fantasy.Call)
 			for _, s := range outputItem.Summary {
 				metadata.Summary = append(metadata.Summary, s.Text)
 			}
+			for _, c := range outputItem.Content {
+				metadata.Content = append(metadata.Content, c.Text)
+			}
 
 			content = append(content, fantasy.ReasoningContent{
-				Text: strings.Join(metadata.Summary, "\n"),
+				Text: metadata.Text(),
 				ProviderMetadata: fantasy.ProviderMetadata{
 					Name: metadata,
 				},
@@ -1069,6 +1072,7 @@ func (o responsesLanguageModel) Stream(ctx context.Context, call fantasy.Call) (
 					metadata := &ResponsesReasoningMetadata{
 						ItemID:  added.Item.ID,
 						Summary: []string{},
+						Content: []string{},
 					}
 					if added.Item.EncryptedContent != "" {
 						metadata.EncryptedContent = &added.Item.EncryptedContent
@@ -1160,6 +1164,7 @@ func (o responsesLanguageModel) Stream(ctx context.Context, call fantasy.Call) (
 						metadata := &ResponsesReasoningMetadata{
 							ItemID:    done.Item.ID,
 							Summary:   make([]string, 0, len(done.Item.Summary)),
+							Content:   state.metadata.Content,
 							Finalized: true,
 						}
 						if done.Item.EncryptedContent != "" {
@@ -1269,6 +1274,38 @@ func (o responsesLanguageModel) Stream(ctx context.Context, call fantasy.Call) (
 					}) {
 						return
 					}
+				}
+
+			case "response.reasoning_text.delta":
+				textDelta := event.AsResponseReasoningTextDelta()
+				state := activeReasoning[textDelta.ItemID]
+				if state != nil {
+					for len(state.metadata.Content) <= int(textDelta.ContentIndex) {
+						state.metadata.Content = append(state.metadata.Content, "")
+					}
+					state.metadata.Content[textDelta.ContentIndex] += textDelta.Delta
+					activeReasoning[textDelta.ItemID] = state
+					if !yield(fantasy.StreamPart{
+						Type:  fantasy.StreamPartTypeReasoningDelta,
+						ID:    textDelta.ItemID,
+						Delta: textDelta.Delta,
+						ProviderMetadata: fantasy.ProviderMetadata{
+							Name: state.metadata,
+						},
+					}) {
+						return
+					}
+				}
+
+			case "response.reasoning_text.done":
+				textDone := event.AsResponseReasoningTextDone()
+				state := activeReasoning[textDone.ItemID]
+				if state != nil {
+					for len(state.metadata.Content) <= int(textDone.ContentIndex) {
+						state.metadata.Content = append(state.metadata.Content, "")
+					}
+					state.metadata.Content[textDone.ContentIndex] = textDone.Text
+					activeReasoning[textDone.ItemID] = state
 				}
 
 			case "response.completed":
