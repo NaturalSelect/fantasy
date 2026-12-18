@@ -163,7 +163,7 @@ func WithUseResponsesAPI() Option {
 	}
 }
 
-// WithResponsesWebSocket sends Responses API calls over a WebSocket and never falls back to HTTP.
+// NOTE: WithResponsesWebSocket uses WebSocket for generation without fallback. Explicit compaction is HTTP-only.
 func WithResponsesWebSocket() Option {
 	return func(o *options) {
 		o.responsesWebSocket = true

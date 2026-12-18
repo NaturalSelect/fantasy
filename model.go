@@ -264,6 +264,20 @@ type CallWarning struct {
 	RawFinishReason string `json:"raw_finish_reason,omitempty"`
 }
 
+// NOTE: CompactModel is optional. Replace the old history with the returned Prompt before appending new turns.
+type CompactModel interface {
+	Compact(context.Context, Call) (*CompactResponse, error)
+}
+
+// NOTE: The prompt may contain opaque provider data. The compaction ID is not a continuation ID.
+type CompactResponse struct {
+	ID               string           `json:"id"`
+	Prompt           Prompt           `json:"prompt"`
+	Usage            Usage            `json:"usage"`
+	Warnings         []CallWarning    `json:"warnings"`
+	ProviderMetadata ProviderMetadata `json:"provider_metadata"`
+}
+
 // LanguageModel represents a language model that can generate responses and stream responses.
 type LanguageModel interface {
 	Generate(context.Context, Call) (*Response, error)

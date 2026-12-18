@@ -43,6 +43,12 @@ func (c responsesChain) continuedBy(model string, input responses.ResponseInputP
 	if len(added) == 0 || !replayed.equal(c.output) {
 		return nil, false
 	}
+	// NOTE: Opaque compacted items replace the old history even when the retained user messages match.
+	for i := range added {
+		if _, opaque := added[i].Overrides(); opaque {
+			return nil, false
+		}
+	}
 	return added, true
 }
 

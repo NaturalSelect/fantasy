@@ -156,7 +156,7 @@ func WithUseResponsesAPI() Option {
 	}
 }
 
-// WithResponsesWebSocket sends Responses API calls over a WebSocket instead of HTTP.
+// NOTE: WithResponsesWebSocket uses WebSocket for generation. Explicit compaction is HTTP-only.
 func WithResponsesWebSocket() Option {
 	return func(o *options) {
 		o.openaiOptions = append(o.openaiOptions, openai.WithResponsesWebSocket())

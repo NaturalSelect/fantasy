@@ -498,16 +498,8 @@ func (a *agent) Generate(ctx context.Context, opts AgentCall) (*AgentResult, err
 			}
 		}
 
-		// Recreate prompt with potentially modified system prompt
 		if stepSystemPrompt != a.settings.systemPrompt {
-			stepPrompt, err := a.createPrompt(stepSystemPrompt, opts.Prompt, opts.Messages, opts.Files...)
-			if err != nil {
-				return nil, err
-			}
-			// Replace system message part, keep the rest
-			if len(stepInputMessages) > 0 && len(stepPrompt) > 0 {
-				stepInputMessages[0] = stepPrompt[0] // Replace system message
-			}
+			stepInputMessages = stepInputMessages.withSystemPrompt(stepSystemPrompt)
 		}
 
 		preparedTools := a.prepareTools(stepTools, a.settings.providerDefinedTools, stepActiveTools, disableAllTools)
@@ -966,15 +958,8 @@ func (a *agent) Stream(ctx context.Context, opts AgentStreamCall) (*AgentResult,
 			}
 		}
 
-		// Recreate prompt with potentially modified system prompt
 		if stepSystemPrompt != a.settings.systemPrompt {
-			stepPrompt, err := a.createPrompt(stepSystemPrompt, call.Prompt, call.Messages, call.Files...)
-			if err != nil {
-				return nil, err
-			}
-			if len(stepInputMessages) > 0 && len(stepPrompt) > 0 {
-				stepInputMessages[0] = stepPrompt[0]
-			}
+			stepInputMessages = stepInputMessages.withSystemPrompt(stepSystemPrompt)
 		}
 
 		preparedTools := a.prepareTools(stepTools, a.settings.providerDefinedTools, stepActiveTools, disableAllTools)
@@ -1222,6 +1207,16 @@ func (a *agent) validateToolCall(toolCall ToolCallContent, availableTools []Agen
 		}
 	}
 	return nil
+}
+
+func (p Prompt) withSystemPrompt(system string) Prompt {
+	if len(p) > 0 && p[0].Role == MessageRoleSystem {
+		p = p[1:]
+	}
+	if system == "" {
+		return p
+	}
+	return append(Prompt{NewSystemMessage(system)}, p...)
 }
 
 func (a *agent) createPrompt(system, prompt string, messages []Message, files ...FilePart) (Prompt, error) {

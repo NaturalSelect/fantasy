@@ -12,6 +12,7 @@ import (
 
 // Global type identifiers for OpenAI Responses API-specific data.
 const (
+	typeResponsesCompactedHistory  = Name + ".responses.compacted_history"
 	TypeResponsesProviderMetadata  = Name + ".responses.metadata"
 	TypeResponsesProviderOptions   = Name + ".responses.options"
 	TypeResponsesReasoningMetadata = Name + ".responses.reasoning_metadata"
@@ -20,6 +21,13 @@ const (
 
 // Register OpenAI Responses API-specific types with the global registry.
 func init() {
+	fantasy.RegisterProviderType(typeResponsesCompactedHistory, func(data []byte) (fantasy.ProviderOptionsData, error) {
+		var history responsesCompactedHistory
+		if err := json.Unmarshal(data, &history); err != nil {
+			return nil, err
+		}
+		return &history, nil
+	})
 	fantasy.RegisterProviderType(TypeResponsesProviderMetadata, func(data []byte) (fantasy.ProviderOptionsData, error) {
 		var v ResponsesProviderMetadata
 		if err := json.Unmarshal(data, &v); err != nil {

@@ -135,28 +135,19 @@ func (o responsesLanguageModel) prepareParams(call fantasy.Call) (*responses.Res
 		})
 	}
 
-	var openaiOptions *ResponsesProviderOptions
-	if opts, ok := call.ProviderOptions[Name]; ok {
-		if typedOpts, ok := opts.(*ResponsesProviderOptions); ok {
-			openaiOptions = typedOpts
-		}
-	}
+	openaiOptions, _ := call.ProviderOptions[Name].(*ResponsesProviderOptions)
 
-	storeEnabled := o.storedChains != nil
-	if openaiOptions != nil && openaiOptions.Store != nil {
-		storeEnabled = *openaiOptions.Store
-	}
+	storeEnabled := o.storeEnabled(openaiOptions)
 	params.Store = param.NewOpt(storeEnabled)
 
-	if openaiOptions != nil && openaiOptions.PreviousResponseID != nil && *openaiOptions.PreviousResponseID != "" {
-		if err := validatePreviousResponseIDPrompt(call.Prompt); err != nil {
-			return nil, warnings, err
-		}
-		if !storeEnabled {
-			return nil, warnings, errors.New(previousResponseIDStoreError)
-		}
-		params.PreviousResponseID = param.NewOpt(*openaiOptions.PreviousResponseID)
+	previousID, err := previousResponseID(call.Prompt, openaiOptions)
+	if err != nil {
+		return nil, warnings, err
 	}
+	if previousID.Valid() && !storeEnabled {
+		return nil, warnings, errors.New(previousResponseIDStoreError)
+	}
+	params.PreviousResponseID = previousID
 
 	input, inputWarnings := toResponsesPrompt(call.Prompt, modelConfig.systemMessageMode, storeEnabled)
 	warnings = append(warnings, inputWarnings...)
@@ -308,6 +299,20 @@ func (o responsesLanguageModel) prepareParams(call fantasy.Call) (*responses.Res
 	return params, warnings, nil
 }
 
+func (o responsesLanguageModel) storeEnabled(opts *ResponsesProviderOptions) bool {
+	if opts != nil && opts.Store != nil {
+		return *opts.Store
+	}
+	return o.storedChains != nil
+}
+
+func previousResponseID(prompt fantasy.Prompt, opts *ResponsesProviderOptions) (param.Opt[string], error) {
+	if opts == nil || opts.PreviousResponseID == nil || *opts.PreviousResponseID == "" {
+		return param.Opt[string]{}, nil
+	}
+	return param.NewOpt(*opts.PreviousResponseID), validatePreviousResponseIDPrompt(prompt)
+}
+
 func validatePreviousResponseIDPrompt(prompt fantasy.Prompt) error {
 	for _, msg := range prompt {
 		switch msg.Role {
@@ -332,29 +337,34 @@ func responsesProviderMetadata(responseID string) fantasy.ProviderMetadata {
 	}
 }
 
-func responsesUsage(resp responses.Response) fantasy.Usage {
+func responsesUsage(tokens responses.ResponseUsage) fantasy.Usage {
 	// OpenAI reports input_tokens INCLUDING cached tokens. Subtract to avoid double-counting.
-	inputTokens := max(resp.Usage.InputTokens-resp.Usage.InputTokensDetails.CachedTokens, 0)
+	inputTokens := max(tokens.InputTokens-tokens.InputTokensDetails.CachedTokens, 0)
 	outputTokens, totalTokens := FoldDisjointReasoning(
-		resp.Usage.OutputTokens,
-		resp.Usage.OutputTokensDetails.ReasoningTokens,
-		resp.Usage.InputTokens+resp.Usage.OutputTokens,
+		tokens.OutputTokens,
+		tokens.OutputTokensDetails.ReasoningTokens,
+		tokens.InputTokens+tokens.OutputTokens,
 	)
-	usage := fantasy.Usage{
-		InputTokens:  inputTokens,
-		OutputTokens: outputTokens,
-		TotalTokens:  totalTokens,
+	return fantasy.Usage{
+		InputTokens:     inputTokens,
+		OutputTokens:    outputTokens,
+		TotalTokens:     totalTokens,
+		ReasoningTokens: tokens.OutputTokensDetails.ReasoningTokens,
+		CacheReadTokens: tokens.InputTokensDetails.CachedTokens,
 	}
-	if resp.Usage.OutputTokensDetails.ReasoningTokens != 0 {
-		usage.ReasoningTokens = resp.Usage.OutputTokensDetails.ReasoningTokens
-	}
-	if resp.Usage.InputTokensDetails.CachedTokens != 0 {
-		usage.CacheReadTokens = resp.Usage.InputTokensDetails.CachedTokens
-	}
-	return usage
+}
+
+type responsesReplay struct {
+	referenceStoredTools bool
+	inlineReasoning      bool
 }
 
 func toResponsesPrompt(prompt fantasy.Prompt, systemMessageMode string, store bool) (responses.ResponseInputParam, []fantasy.CallWarning) {
+	replay := responsesReplay{referenceStoredTools: store, inlineReasoning: !store}
+	return replay.convertPrompt(prompt, systemMessageMode)
+}
+
+func (replay responsesReplay) convertPrompt(prompt fantasy.Prompt, systemMessageMode string) (responses.ResponseInputParam, []fantasy.CallWarning) {
 	var input responses.ResponseInputParam
 	var warnings []fantasy.CallWarning
 
@@ -476,6 +486,14 @@ func toResponsesPrompt(prompt fantasy.Prompt, systemMessageMode string, store bo
 			input = append(input, responses.ResponseInputItemParamOfMessage(contentParts, responses.EasyInputMessageRoleUser))
 
 		case fantasy.MessageRoleAssistant:
+			if history, ok := msg.ProviderOptions[Name].(*responsesCompactedHistory); ok {
+				for _, item := range history.Output {
+					input = append(input, param.Override[responses.ResponseInputItemUnionParam](item))
+				}
+				if len(msg.Content) == 0 {
+					continue
+				}
+			}
 			startIdx := len(input)
 			seenReasoning := make(map[string]bool)
 			for _, c := range msg.Content {
@@ -502,7 +520,7 @@ func toResponsesPrompt(prompt fantasy.Prompt, systemMessageMode string, store bo
 					}
 
 					if toolCallPart.ProviderExecuted {
-						if store {
+						if replay.referenceStoredTools {
 							// Round-trip provider-executed tools via
 							// item_reference, letting the API resolve
 							// the stored output item by ID.
@@ -521,12 +539,9 @@ func toResponsesPrompt(prompt fantasy.Prompt, systemMessageMode string, store bo
 					// recognised Responses API input type; skip.
 					continue
 				case fantasy.ContentTypeReasoning:
-					// Stateless requests must replay encrypted content inline.
-					// An item reference alone cannot resolve an unstored item.
-					// Only finalized metadata is replayed: unfinalized content can
-					// be a partial placeholder from the added stream event.
+					// NOTE: Unfinalized metadata may only contain a placeholder from the first stream event.
 					metadata := GetReasoningMetadata(c.Options())
-					if store || metadata == nil || !metadata.Finalized || metadata.ItemID == "" || metadata.EncryptedContent == nil || *metadata.EncryptedContent == "" || seenReasoning[metadata.ItemID] {
+					if !replay.inlineReasoning || metadata == nil || !metadata.Finalized || metadata.ItemID == "" || metadata.EncryptedContent == nil || *metadata.EncryptedContent == "" || seenReasoning[metadata.ItemID] {
 						continue
 					}
 					seenReasoning[metadata.ItemID] = true
@@ -899,7 +914,7 @@ func (o responsesLanguageModel) Generate(ctx context.Context, call fantasy.Call)
 		}
 	}
 
-	usage := responsesUsage(*response)
+	usage := responsesUsage(response.Usage)
 	finishReason := mapResponsesFinishReason(response.IncompleteDetails.Reason, hasFunctionCall)
 	truncatedWithToolCalls := hasFunctionCall && abnormalFinishReason(finishReason)
 	if truncatedWithToolCalls {
@@ -1261,14 +1276,14 @@ func (o responsesLanguageModel) Stream(ctx context.Context, call fantasy.Call) (
 				completed := event.AsResponseCompleted()
 				responseID = completed.Response.ID
 				finishReason = mapResponsesFinishReason(completed.Response.IncompleteDetails.Reason, hasFunctionCall)
-				usage = responsesUsage(completed.Response)
+				usage = responsesUsage(completed.Response.Usage)
 
 			case "response.incomplete":
 				sawTerminalEvent = true
 				incomplete := event.AsResponseIncomplete()
 				responseID = incomplete.Response.ID
 				finishReason = mapResponsesFinishReason(incomplete.Response.IncompleteDetails.Reason, hasFunctionCall)
-				usage = responsesUsage(incomplete.Response)
+				usage = responsesUsage(incomplete.Response.Usage)
 
 			case "response.failed":
 				failed := event.AsResponseFailed()
@@ -1518,7 +1533,7 @@ func (o responsesLanguageModel) generateObjectWithJSONMode(ctx context.Context, 
 	}
 
 	if jsonText == "" {
-		usage := responsesUsage(*response)
+		usage := responsesUsage(response.Usage)
 		finishReason := mapResponsesFinishReason(response.IncompleteDetails.Reason, false)
 		return nil, &fantasy.NoObjectGeneratedError{
 			RawText:      "",
@@ -1536,7 +1551,7 @@ func (o responsesLanguageModel) generateObjectWithJSONMode(ctx context.Context, 
 		obj, err = schema.ParseAndValidate(jsonText, call.Schema)
 	}
 
-	usage := responsesUsage(*response)
+	usage := responsesUsage(response.Usage)
 	finishReason := mapResponsesFinishReason(response.IncompleteDetails.Reason, false)
 
 	if err != nil {
@@ -1679,14 +1694,14 @@ func (o responsesLanguageModel) streamObjectWithJSONMode(ctx context.Context, ca
 				completed := event.AsResponseCompleted()
 				responseID = completed.Response.ID
 				finishReason = mapResponsesFinishReason(completed.Response.IncompleteDetails.Reason, hasFunctionCall)
-				usage = responsesUsage(completed.Response)
+				usage = responsesUsage(completed.Response.Usage)
 
 			case "response.incomplete":
 				sawTerminalEvent = true
 				incomplete := event.AsResponseIncomplete()
 				responseID = incomplete.Response.ID
 				finishReason = mapResponsesFinishReason(incomplete.Response.IncompleteDetails.Reason, hasFunctionCall)
-				usage = responsesUsage(incomplete.Response)
+				usage = responsesUsage(incomplete.Response.Usage)
 
 			case "response.failed":
 				failed := event.AsResponseFailed()

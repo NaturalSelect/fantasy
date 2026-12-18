@@ -829,34 +829,20 @@ func (t *ToolResultPart) UnmarshalJSON(data []byte) error {
 // UnmarshalJSON implements json.Unmarshaler for Message.
 func (m *Message) UnmarshalJSON(data []byte) error {
 	var aux struct {
-		Role            MessageRole                `json:"role"`
-		Content         []json.RawMessage          `json:"content"`
-		ProviderOptions map[string]json.RawMessage `json:"provider_options"`
+		Role            MessageRole     `json:"role"`
+		Content         rawMessageParts `json:"content"`
+		ProviderOptions ProviderOptions `json:"provider_options"`
 	}
 
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
 
-	m.Role = aux.Role
-
-	m.Content = make([]MessagePart, len(aux.Content))
-	for i, rawPart := range aux.Content {
-		part, err := UnmarshalMessagePart(rawPart)
-		if err != nil {
-			return fmt.Errorf("failed to unmarshal message part at index %d: %w", i, err)
-		}
-		m.Content[i] = part
+	content, err := aux.Content.decode()
+	if err != nil {
+		return err
 	}
-
-	if len(aux.ProviderOptions) > 0 {
-		options, err := UnmarshalProviderOptions(aux.ProviderOptions)
-		if err != nil {
-			return err
-		}
-		m.ProviderOptions = options
-	}
-
+	*m = Message{Role: aux.Role, Content: content, ProviderOptions: aux.ProviderOptions}
 	return nil
 }
 
