@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"charm.land/fantasy"
@@ -30,14 +31,43 @@ func (e *responsesHandshakeError) Error() string { return e.cause.Error() }
 
 func (e *responsesHandshakeError) Unwrap() error { return e.cause }
 
-func dialResponsesSocket(ctx context.Context, client openai.Client, handshakeKey string, callOptions []option.RequestOption) (*responsesSocket, error) {
-	var handshake *http.Response
-	// NOTE: The upgrade response must stay unwrapped, since a 101 body has to remain read-write.
-	connection, err := client.Responses.Connect(ctx, responses.ResponseConnectionOptions{}, append(callOptions, option.WithResponseInto(&handshake))...)
-	if err != nil {
-		return nil, &responsesHandshakeError{cause: err, response: handshake}
+// NOTE: The SDK reads control frames in the background, even when a pooled socket has no request.
+type responsesSocketBody struct {
+	io.ReadWriteCloser
+	waiting atomic.Pointer[responsesSocketDecoder]
+}
+
+func (b *responsesSocketBody) wrapUpgrade(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+	res, err := next(req)
+	if err != nil || res == nil || res.StatusCode != http.StatusSwitchingProtocols {
+		return res, err
 	}
-	return &responsesSocket{connection: connection, handshake: handshake, handshakeKey: handshakeKey, openedAt: time.Now()}, nil
+	if body, ok := res.Body.(io.ReadWriteCloser); ok {
+		b.ReadWriteCloser = body
+		res.Body = b
+	}
+	return res, nil
+}
+
+func (b *responsesSocketBody) Read(p []byte) (int, error) {
+	n, err := b.ReadWriteCloser.Read(p)
+	if d := b.waiting.Load(); n > 0 && d != nil {
+		fantasy.NoteStreamActivity(d.ctx)
+	}
+	return n, err
+}
+
+func dialResponsesSocket(ctx context.Context, client openai.Client, handshakeKey string, callOptions []option.RequestOption) (*responsesSocket, error) {
+	socket := &responsesSocket{handshakeKey: handshakeKey}
+	callOptions = append(callOptions, option.WithResponseInto(&socket.handshake), option.WithMiddleware(socket.body.wrapUpgrade))
+	connection, err := client.Responses.Connect(ctx, responses.ResponseConnectionOptions{}, callOptions...)
+	if err != nil {
+		return nil, &responsesHandshakeError{cause: err, response: socket.handshake}
+	}
+	fantasy.NoteStreamActivity(ctx)
+	socket.connection = connection
+	socket.openedAt = time.Now()
+	return socket, nil
 }
 
 func (o responsesLanguageModel) streamResponseOverSocket(ctx context.Context, params *responses.ResponseNewParams, capture *responseCapture, handshakeKey string, callOptions []option.RequestOption) (*ssestream.Stream[responses.ResponseStreamEventUnion], func()) {
@@ -182,12 +212,15 @@ type responsesSocketDecoder struct {
 
 func (d *responsesSocketDecoder) Next() bool {
 	for !d.done {
+		d.socket.body.waiting.Store(d)
 		event, err := d.socket.connection.Recv(d.ctx)
+		d.socket.body.waiting.Store(nil)
 		if err != nil {
 			d.abort(err)
 			return false
 		}
 		if d.refusedContinuation(event) {
+			fantasy.NoteStreamActivity(d.ctx)
 			if err := d.resendInFull(); err != nil {
 				d.abort(err)
 				return false

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/charmbracelet/openai-go/option"
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 )
@@ -266,6 +267,69 @@ func TestResponsesWebSocketStream_IdleTimeoutClosesASilentSocket(t *testing.T) {
 			require.Empty(t, pool.idle)
 		})
 	}
+}
+
+func TestResponsesWebSocketStream_IdleTimeoutRestartsAtUpgrade(t *testing.T) {
+	t.Parallel()
+
+	const timeout = 500 * time.Millisecond
+	server := newFakeResponsesSocketServer(t, func(_, _ int, _ map[string]any) socketReply {
+		time.Sleep(3 * timeout / 5)
+		return socketReply{events: socketTextResponse("resp_1", "hi")}
+	})
+	delayUpgrade := option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		time.Sleep(3 * timeout / 5)
+		return next(req)
+	})
+	model := newResponsesSocketModel(t, server.server.URL, WithSDKOptions(delayUpgrade))
+
+	stream, err := fantasy.StreamWithIdleTimeout(t.Context(), model, fantasy.Call{Prompt: testPrompt}, timeout)
+	require.NoError(t, err)
+	requireStreamFinish(t, drainStream(stream))
+}
+
+func TestResponsesWebSocketStream_IdleTimeoutCountsPingsOnReusedSocket(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		for _, id := range []string{"resp_1", "resp_2"} {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+			if id == "resp_2" {
+				// NOTE: Ping waits for a pong, so the server must keep reading control frames.
+				conn.CloseRead(ctx)
+				for range sseCommentCount {
+					time.Sleep(sseCommentGap)
+					if err := conn.Ping(ctx); err != nil {
+						return
+					}
+				}
+			}
+			for _, event := range socketTextResponse(id, id) {
+				if err := conn.Write(ctx, websocket.MessageText, []byte(event)); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	model := newResponsesSocketModel(t, server.URL)
+	streamFinish(t, model, fantasy.Call{Prompt: testPrompt})
+	prompt := continuedPrompt(testPrompt, "resp_1", "again")
+	stream, err := fantasy.StreamWithIdleTimeout(t.Context(), model, fantasy.Call{Prompt: prompt}, sseIdleTimeout)
+	require.NoError(t, err)
+	parts := drainStream(stream)
+	requireStreamFinish(t, parts)
+	require.Equal(t, "resp_2", streamText(parts))
 }
 
 func TestResponsesWebSocketStream_IdleTimeoutKeepsAFinishedSocketPooled(t *testing.T) {

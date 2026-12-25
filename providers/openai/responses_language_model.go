@@ -1638,7 +1638,7 @@ func (o responsesLanguageModel) streamObjectWithJSONMode(ctx context.Context, ca
 
 		for !sawTerminalEvent && stream.Next() {
 			event := stream.Current()
-			// NOTE: A socket has no response body to read, so each event is what shows the server is alive.
+			// NOTE: A buffered event may produce neither a new network read nor an object part.
 			fantasy.NoteStreamActivity(ctx)
 
 			switch event.Type {
