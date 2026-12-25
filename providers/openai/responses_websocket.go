@@ -8,7 +8,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"sync/atomic"
 	"time"
 
 	"charm.land/fantasy"
@@ -31,35 +30,9 @@ func (e *responsesHandshakeError) Error() string { return e.cause.Error() }
 
 func (e *responsesHandshakeError) Unwrap() error { return e.cause }
 
-// NOTE: The SDK reads control frames in the background, even when a pooled socket has no request.
-type responsesSocketBody struct {
-	io.ReadWriteCloser
-	waiting atomic.Pointer[responsesSocketDecoder]
-}
-
-func (b *responsesSocketBody) wrapUpgrade(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
-	res, err := next(req)
-	if err != nil || res == nil || res.StatusCode != http.StatusSwitchingProtocols {
-		return res, err
-	}
-	if body, ok := res.Body.(io.ReadWriteCloser); ok {
-		b.ReadWriteCloser = body
-		res.Body = b
-	}
-	return res, nil
-}
-
-func (b *responsesSocketBody) Read(p []byte) (int, error) {
-	n, err := b.ReadWriteCloser.Read(p)
-	if d := b.waiting.Load(); n > 0 && d != nil {
-		fantasy.NoteStreamActivity(d.ctx)
-	}
-	return n, err
-}
-
 func dialResponsesSocket(ctx context.Context, client openai.Client, handshakeKey string, callOptions []option.RequestOption) (*responsesSocket, error) {
 	socket := &responsesSocket{handshakeKey: handshakeKey}
-	callOptions = append(callOptions, option.WithResponseInto(&socket.handshake), option.WithMiddleware(socket.body.wrapUpgrade))
+	callOptions = append(callOptions, option.WithResponseInto(&socket.handshake))
 	connection, err := client.Responses.Connect(ctx, responses.ResponseConnectionOptions{}, callOptions...)
 	if err != nil {
 		return nil, &responsesHandshakeError{cause: err, response: socket.handshake}
@@ -212,15 +185,14 @@ type responsesSocketDecoder struct {
 
 func (d *responsesSocketDecoder) Next() bool {
 	for !d.done {
-		d.socket.body.waiting.Store(d)
 		event, err := d.socket.connection.Recv(d.ctx)
-		d.socket.body.waiting.Store(nil)
 		if err != nil {
 			d.abort(err)
 			return false
 		}
+		// NOTE: Control frames keep the socket alive, not the response. Only complete events count.
+		fantasy.NoteStreamActivity(d.ctx)
 		if d.refusedContinuation(event) {
-			fantasy.NoteStreamActivity(d.ctx)
 			if err := d.resendInFull(); err != nil {
 				d.abort(err)
 				return false

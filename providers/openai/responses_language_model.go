@@ -1675,8 +1675,10 @@ func (o responsesLanguageModel) streamObjectWithJSONMode(ctx context.Context, ca
 
 		for !sawTerminalEvent && stream.Next() {
 			event := stream.Current()
-			// NOTE: A buffered event may produce neither a new network read nor an object part.
-			fantasy.NoteStreamActivity(ctx)
+			// NOTE: Buffered SSE events may produce neither a new network read nor an object part.
+			if o.sockets == nil {
+				fantasy.NoteStreamActivity(ctx)
+			}
 
 			switch event.Type {
 			case "response.created":

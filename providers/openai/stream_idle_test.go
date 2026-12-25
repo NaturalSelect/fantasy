@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -288,9 +290,10 @@ func TestResponsesWebSocketStream_IdleTimeoutRestartsAtUpgrade(t *testing.T) {
 	requireStreamFinish(t, drainStream(stream))
 }
 
-func TestResponsesWebSocketStream_IdleTimeoutCountsPingsOnReusedSocket(t *testing.T) {
+func TestResponsesWebSocketStream_IdleTimeoutIgnoresPingsOnReusedSocket(t *testing.T) {
 	t.Parallel()
 
+	var sawPong atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -311,6 +314,7 @@ func TestResponsesWebSocketStream_IdleTimeoutCountsPingsOnReusedSocket(t *testin
 					if err := conn.Ping(ctx); err != nil {
 						return
 					}
+					sawPong.Store(true)
 				}
 			}
 			for _, event := range socketTextResponse(id, id) {
@@ -327,9 +331,43 @@ func TestResponsesWebSocketStream_IdleTimeoutCountsPingsOnReusedSocket(t *testin
 	prompt := continuedPrompt(testPrompt, "resp_1", "again")
 	stream, err := fantasy.StreamWithIdleTimeout(t.Context(), model, fantasy.Call{Prompt: prompt}, sseIdleTimeout)
 	require.NoError(t, err)
-	parts := drainStream(stream)
-	requireStreamFinish(t, parts)
-	require.Equal(t, "resp_2", streamText(parts))
+	streamErr := requireStreamError(t, drainStream(stream))
+	require.ErrorIs(t, streamErr, fantasy.ErrStreamIdleTimeout)
+	require.True(t, sawPong.Load(), "the client must have answered a ping before the idle timeout")
+}
+
+func TestResponsesWebSocketStreamObject_IdleTimeoutIgnoresIncompleteMessages(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		ctx := r.Context()
+		if _, _, err := conn.Read(ctx); err != nil {
+			return
+		}
+		writer, err := conn.Writer(ctx, websocket.MessageText)
+		if err != nil {
+			return
+		}
+		// NOTE: Exceed the write buffer so bytes reach the client before the final frame.
+		fragment := strings.Repeat(" ", 8192)
+		for range sseCommentCount {
+			if _, err := io.WriteString(writer, fragment); err != nil {
+				return
+			}
+			time.Sleep(sseCommentGap)
+		}
+		_, _ = io.WriteString(writer, socketCreatedEvent("resp_1"))
+		_ = writer.Close()
+	}))
+	t.Cleanup(server.Close)
+
+	model := newResponsesSocketModel(t, server.URL)
+	requireObjectIdleTimeout(t, collectIdleObject(t, model))
 }
 
 func TestResponsesWebSocketStream_IdleTimeoutKeepsAFinishedSocketPooled(t *testing.T) {
