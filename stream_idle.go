@@ -136,26 +136,19 @@ func (w *streamIdleWatch) stop() {
 func watchParts[P any](w *streamIdleWatch, stream iter.Seq[P], kinds partKinds[P]) iter.Seq[P] {
 	return func(yield func(P) bool) {
 		defer w.stop()
-		// NOTE: A stream that delivered its finish or an error part has nothing left to report.
-		ended := false
 		for part := range stream {
-			if kinds.isFinish(part) {
-				ended = true
-			}
-			if kinds.isError(part) {
-				ended = true
-				// NOTE: The provider reports our own cancellation as a context error, which must not hide the timeout.
-				if w.expired() {
-					part = kinds.withError(part, w.timeoutError())
-				}
-			}
 			w.pause()
-			if !yield(part) {
+			isError := kinds.isError(part)
+			// NOTE: The provider reports our own cancellation as a context error, which must not hide the timeout.
+			if isError && w.expired() {
+				part = kinds.withError(part, w.timeoutError())
+			}
+			if !yield(part) || isError || kinds.isFinish(part) {
 				return
 			}
 			w.resume()
 		}
-		if !ended && w.expired() {
+		if w.expired() {
 			yield(kinds.errorPart(w.timeoutError()))
 		}
 	}

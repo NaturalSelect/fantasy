@@ -268,6 +268,7 @@ func (l *languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.
 		}
 
 		for resp := range ch {
+			fantasy.NoteStreamActivity(ctx)
 			if receivedAt.IsZero() {
 				receivedAt = time.Now()
 			}

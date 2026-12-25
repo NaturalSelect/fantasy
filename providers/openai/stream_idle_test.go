@@ -115,6 +115,43 @@ func TestStreamIdleTimeout_SSECommentLinesKeepTheStreamAlive(t *testing.T) {
 	}
 }
 
+func TestStreamIdleTimeout_ResponseHeadersRestartTheClock(t *testing.T) {
+	t.Parallel()
+
+	const timeout = 500 * time.Millisecond
+	api := idleSSEAPIs()[0]
+	server := serveIdleSSE(t, func(_ *http.Request, send func(string)) {
+		time.Sleep(3 * timeout / 5)
+		send("")
+		time.Sleep(3 * timeout / 5)
+		send(api.start + api.end)
+	})
+
+	stream, err := fantasy.StreamWithIdleTimeout(t.Context(), api.model(t, server.URL), fantasy.Call{Prompt: testPrompt}, timeout)
+	require.NoError(t, err)
+	requireStreamFinish(t, drainStream(stream))
+}
+
+func TestStreamIdleTimeout_TerminalEventDoesNotRequireEOF(t *testing.T) {
+	t.Parallel()
+
+	for _, api := range idleSSEAPIs() {
+		t.Run(api.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := serveIdleSSE(t, func(r *http.Request, send func(string)) {
+				send(api.start + api.end)
+				<-r.Context().Done()
+			})
+			model := api.model(t, server.URL)
+			stream, err := fantasy.StreamWithIdleTimeout(t.Context(), model, fantasy.Call{Prompt: testPrompt}, sseIdleTimeout)
+			require.NoError(t, err)
+			requireStreamFinish(t, drainStream(stream))
+			requireObjectFinished(t, collectIdleObject(t, model))
+		})
+	}
+}
+
 func TestStreamIdleTimeout_ASilentSSEStreamIsCutOff(t *testing.T) {
 	t.Parallel()
 

@@ -15,6 +15,8 @@ func Middleware(req *http.Request, next func(*http.Request) (*http.Response, err
 	if err != nil || res == nil || res.Body == nil {
 		return res, err
 	}
+	// NOTE: Headers can arrive well before the first body bytes.
+	fantasy.NoteStreamActivity(req.Context())
 	res.Body = &body{ReadCloser: res.Body, ctx: req.Context()}
 	return res, err
 }

@@ -56,6 +56,29 @@ func idleObjectParts(t *testing.T, url string) []fantasy.ObjectStreamPart {
 	return parts
 }
 
+func TestStreamIdleTimeout_ChunksWithoutTextKeepTheStreamAlive(t *testing.T) {
+	t.Parallel()
+
+	server := serveIdleChunks(t, func(_ *http.Request, send func(map[string]any)) {
+		for range idleTestChunkCount {
+			send(idleEmptyCandidate())
+			time.Sleep(idleTestChunkGap)
+		}
+		last := idleTextCandidate("hello")
+		last["finishReason"] = "STOP"
+		send(last)
+	})
+
+	stream, err := fantasy.StreamWithIdleTimeout(t.Context(), objectStreamModel(t, server.URL), fantasy.Call{Prompt: objectStreamCall().Prompt}, idleTestTimeout)
+	require.NoError(t, err)
+	var last fantasy.StreamPart
+	for part := range stream {
+		require.NoError(t, part.Error)
+		last = part
+	}
+	require.Equal(t, fantasy.StreamPartTypeFinish, last.Type)
+}
+
 func TestStreamObjectIdleTimeout_ChunksWithoutAnObjectKeepTheStreamAlive(t *testing.T) {
 	t.Parallel()
 

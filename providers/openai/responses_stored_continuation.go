@@ -185,5 +185,8 @@ func (o responsesLanguageModel) streamStoredResponse(ctx context.Context, params
 		stream = o.client.Responses.NewStreaming(ctx, request, requestOptions...)
 		return stream.Err()
 	})
-	return stream, func() { attempt.recordStreamed(stream) }
+	return stream, func() {
+		_ = stream.Close()
+		attempt.recordStreamed(stream)
+	}
 }

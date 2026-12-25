@@ -786,7 +786,7 @@ func (o responsesLanguageModel) streamResponse(ctx context.Context, params *resp
 		return o.streamStoredResponse(ctx, params, capture, callOptions)
 	}
 	stream := o.client.Responses.NewStreaming(ctx, *params, capture.streamRequestOptions(o.headerFunc, callOptions)...)
-	return stream, func() {}
+	return stream, func() { _ = stream.Close() }
 }
 
 func (o responsesLanguageModel) Generate(ctx context.Context, call fantasy.Call) (*fantasy.Response, error) {
@@ -1018,7 +1018,7 @@ func (o responsesLanguageModel) Stream(ctx context.Context, call fantasy.Call) (
 			}
 		}
 
-		for stream.Next() {
+		for !sawTerminalEvent && stream.Next() {
 			if receivedAt.IsZero() {
 				receivedAt = time.Now()
 			}
@@ -1636,7 +1636,7 @@ func (o responsesLanguageModel) streamObjectWithJSONMode(ctx context.Context, ca
 		var sawTerminalEvent bool
 		hasFunctionCall := false
 
-		for stream.Next() {
+		for !sawTerminalEvent && stream.Next() {
 			event := stream.Current()
 			// NOTE: A socket has no response body to read, so each event is what shows the server is alive.
 			fantasy.NoteStreamActivity(ctx)

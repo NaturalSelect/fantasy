@@ -1522,6 +1522,7 @@ func (a languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.S
 	stream, recordThread := a.openMessageStream(ctx, call, request)
 	acc := anthropic.BetaMessage{}
 	return func(yield func(fantasy.StreamPart) bool) {
+		defer func() { _ = stream.Close() }()
 		var receivedAt time.Time
 		emit := yield
 		yield = func(part fantasy.StreamPart) bool {
@@ -1544,7 +1545,7 @@ func (a languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.S
 		// it could not index, and max_tokens truncation sends no stop event.
 		openToolBlocks := map[int64]*openToolBlock{}
 
-		for stream.Next() {
+		for !sawMessageStop && stream.Next() {
 			if receivedAt.IsZero() {
 				receivedAt = time.Now()
 			}

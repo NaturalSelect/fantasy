@@ -151,8 +151,9 @@ func TestStreamWithIdleTimeout_AFinishedStreamIsNotReportedAsIdle(t *testing.T) 
 		if !yield(StreamPart{Type: StreamPartTypeFinish, FinishReason: FinishReasonStop}) {
 			return
 		}
-		// NOTE: The provider lingers after its finish until the clock runs out.
+		// NOTE: Some providers report cancellation while waiting for the connection to close.
 		<-ctx.Done()
+		yield(StreamPart{Type: StreamPartTypeError, Error: ctx.Err()})
 	})
 
 	parts := collectIdleParts(t, model, idleTestTimeout)

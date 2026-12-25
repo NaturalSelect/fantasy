@@ -810,6 +810,7 @@ func (g *languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.
 				return
 			}
 
+			fantasy.NoteStreamActivity(ctx)
 			if len(resp.Candidates) > 0 && resp.Candidates[0].Content != nil {
 				for _, part := range resp.Candidates[0].Content.Parts {
 					switch {

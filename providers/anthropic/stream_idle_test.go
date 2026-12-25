@@ -90,6 +90,27 @@ func TestStreamIdleTimeout_PingEventsKeepTheStreamAlive(t *testing.T) {
 	}
 }
 
+func TestStreamIdleTimeout_MessageStopDoesNotRequireEOF(t *testing.T) {
+	t.Parallel()
+
+	for name, opts := range idleTestModels() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			server := serveIdleStream(t, func(r *http.Request, send func(string)) {
+				send(idleTestHead() + idleTestTail())
+				<-r.Context().Done()
+			})
+			var last fantasy.StreamPart
+			for part := range idleStream(t, server.URL, opts) {
+				require.NoError(t, part.Error)
+				last = part
+			}
+			require.Equal(t, fantasy.StreamPartTypeFinish, last.Type)
+		})
+	}
+}
+
 func TestStreamIdleTimeout_ASilentStreamIsCutOff(t *testing.T) {
 	t.Parallel()
 

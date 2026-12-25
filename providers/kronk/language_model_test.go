@@ -6,6 +6,8 @@ import (
 	"io"
 	"reflect"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
@@ -272,6 +274,46 @@ func TestStreamResponse(t *testing.T) {
 	if got := client.document["stream_options"]; !reflect.DeepEqual(got, model.D{"include_usage": true}) {
 		t.Errorf("stream_options: got %#v, want include_usage", got)
 	}
+}
+
+type usageStreamModel struct{ fakeChatModel }
+
+func (m *usageStreamModel) ChatStreaming(ctx context.Context, _ model.D) (<-chan model.ChatResponse, error) {
+	ch := make(chan model.ChatResponse)
+	go func() {
+		defer close(ch)
+		for range 3 {
+			time.Sleep(time.Second)
+			select {
+			case <-ctx.Done():
+				return
+			case ch <- model.ChatResponse{Usage: &model.Usage{TotalTokens: 1}}:
+			}
+		}
+		finish := model.FinishReasonLength
+		ch <- model.ChatResponse{Choices: []model.Choice{{FinishReasonPtr: &finish}}}
+	}()
+	return ch, nil
+}
+
+func TestStreamIdleTimeout_UsageChunksKeepTheStreamAlive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lm := newLanguageModel("model", Name, &usageStreamModel{})
+		stream, err := fantasy.StreamWithIdleTimeout(t.Context(), lm, fantasy.Call{}, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var last fantasy.StreamPart
+		for part := range stream {
+			if part.Error != nil {
+				t.Fatal(part.Error)
+			}
+			last = part
+		}
+		if last.Type != fantasy.StreamPartTypeFinish {
+			t.Fatalf("last part: got %v, want finish", last.Type)
+		}
+	})
 }
 
 func TestStreamIncomplete(t *testing.T) {
