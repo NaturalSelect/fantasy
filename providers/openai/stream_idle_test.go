@@ -290,10 +290,19 @@ func TestResponsesWebSocketStream_IdleTimeoutRestartsAtUpgrade(t *testing.T) {
 	requireStreamFinish(t, drainStream(stream))
 }
 
-func TestResponsesWebSocketStream_IdleTimeoutIgnoresPingsOnReusedSocket(t *testing.T) {
+func sendSocketPings(ctx context.Context, conn *websocket.Conn) error {
+	for range sseCommentCount {
+		time.Sleep(sseCommentGap)
+		if err := conn.Ping(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestResponsesWebSocketStream_PingsKeepReusedSocketAlive(t *testing.T) {
 	t.Parallel()
 
-	var sawPong atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -309,12 +318,8 @@ func TestResponsesWebSocketStream_IdleTimeoutIgnoresPingsOnReusedSocket(t *testi
 			if id == "resp_2" {
 				// NOTE: Ping waits for a pong, so the server must keep reading control frames.
 				conn.CloseRead(ctx)
-				for range sseCommentCount {
-					time.Sleep(sseCommentGap)
-					if err := conn.Ping(ctx); err != nil {
-						return
-					}
-					sawPong.Store(true)
+				if err := sendSocketPings(ctx, conn); err != nil {
+					return
 				}
 			}
 			for _, event := range socketTextResponse(id, id) {
@@ -331,9 +336,69 @@ func TestResponsesWebSocketStream_IdleTimeoutIgnoresPingsOnReusedSocket(t *testi
 	prompt := continuedPrompt(testPrompt, "resp_1", "again")
 	stream, err := fantasy.StreamWithIdleTimeout(t.Context(), model, fantasy.Call{Prompt: prompt}, sseIdleTimeout)
 	require.NoError(t, err)
-	streamErr := requireStreamError(t, drainStream(stream))
-	require.ErrorIs(t, streamErr, fantasy.ErrStreamIdleTimeout)
-	require.True(t, sawPong.Load(), "the client must have answered a ping before the idle timeout")
+	parts := drainStream(stream)
+	requireStreamFinish(t, parts)
+	require.Equal(t, "resp_2", streamText(parts))
+}
+
+func TestResponsesWebSocketStreamObject_IdleTimeoutAfterPingsStop(t *testing.T) {
+	t.Parallel()
+
+	var pingsDone atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		if _, _, err := conn.Read(ctx); err != nil {
+			return
+		}
+		if err := conn.Write(ctx, websocket.MessageText, []byte(socketCreatedEvent("resp_1"))); err != nil {
+			return
+		}
+		closed := conn.CloseRead(ctx)
+		if err := sendSocketPings(ctx, conn); err != nil {
+			return
+		}
+		pingsDone.Store(true)
+		<-closed.Done()
+	}))
+	t.Cleanup(server.Close)
+
+	parts := collectIdleObject(t, newResponsesSocketModel(t, server.URL))
+	require.True(t, pingsDone.Load(), "the request must stay alive until the last ping")
+	requireObjectIdleTimeout(t, parts)
+}
+
+func TestResponsesWebSocketHeartbeatsAcrossReads(t *testing.T) {
+	t.Parallel()
+
+	var body responsesSocketBody
+	require.False(t, body.sawHeartbeat([]byte{0x89}))
+	require.False(t, body.sawHeartbeat([]byte{2, 'a'}))
+	require.True(t, body.sawHeartbeat([]byte{'b', 0x81, 0}))
+	require.True(t, body.sawHeartbeat([]byte{0x81, 1, 'x', 0x8a, 0}))
+	require.False(t, body.sawHeartbeat([]byte{0x88, 0}))
+
+	// NOTE: Bytes resembling control frames inside a payload must not count as heartbeats.
+	for _, frame := range []struct {
+		header []byte
+		size   int
+	}{
+		{[]byte{0x82, 2}, 2},
+		{[]byte{0x82, 126, 0, 126}, 126},
+		{[]byte{0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0}, 65536},
+	} {
+		for _, b := range frame.header {
+			require.False(t, body.sawHeartbeat([]byte{b}))
+		}
+		require.False(t, body.sawHeartbeat(make([]byte, frame.size-2)))
+		require.False(t, body.sawHeartbeat([]byte{0x89, 0}))
+		require.True(t, body.sawHeartbeat([]byte{0x8a, 1, 'x'}))
+	}
 }
 
 func TestResponsesWebSocketStreamObject_IdleTimeoutIgnoresIncompleteMessages(t *testing.T) {

@@ -37,6 +37,7 @@ func newResponsesSocketPool() *responsesSocketPool {
 
 type responsesSocket struct {
 	connection *responses.ResponseConnection
+	body       responsesSocketBody
 	handshake  *http.Response
 	// NOTE: Per-call headers travel in the handshake only, so they pin the connection.
 	handshakeKey string

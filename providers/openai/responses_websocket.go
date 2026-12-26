@@ -32,7 +32,7 @@ func (e *responsesHandshakeError) Unwrap() error { return e.cause }
 
 func dialResponsesSocket(ctx context.Context, client openai.Client, handshakeKey string, callOptions []option.RequestOption) (*responsesSocket, error) {
 	socket := &responsesSocket{handshakeKey: handshakeKey}
-	callOptions = append(callOptions, option.WithResponseInto(&socket.handshake))
+	callOptions = append(callOptions, option.WithResponseInto(&socket.handshake), option.WithMiddleware(socket.body.wrapUpgrade))
 	connection, err := client.Responses.Connect(ctx, responses.ResponseConnectionOptions{}, callOptions...)
 	if err != nil {
 		return nil, &responsesHandshakeError{cause: err, response: socket.handshake}
@@ -185,12 +185,13 @@ type responsesSocketDecoder struct {
 
 func (d *responsesSocketDecoder) Next() bool {
 	for !d.done {
+		d.socket.body.waiting.Store(d)
 		event, err := d.socket.connection.Recv(d.ctx)
+		d.socket.body.waiting.Store(nil)
 		if err != nil {
 			d.abort(err)
 			return false
 		}
-		// NOTE: Control frames keep the socket alive, not the response. Only complete events count.
 		fantasy.NoteStreamActivity(d.ctx)
 		if d.refusedContinuation(event) {
 			if err := d.resendInFull(); err != nil {
