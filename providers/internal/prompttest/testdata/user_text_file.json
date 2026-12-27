@@ -1,0 +1,36 @@
+{
+  "openai,openaicompat": {
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "summarize this",
+            "type": "text"
+          },
+          {
+            "text": "first line\nsecond line",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "warnings": []
+  },
+  "openrouter,vercel": {
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "summarize this",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "warnings": [
+      "other: file part media type text/plain not supported"
+    ]
+  }
+}

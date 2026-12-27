@@ -100,9 +100,23 @@ func TestGenerate_SendsCacheTTL(t *testing.T) {
 			path: []any{"messages", 0, "content", 0, "cache_control"},
 		},
 		{
+			name: "image URL",
+			call: func(_ *testing.T, options fantasy.ProviderOptions, _ CacheTTL) fantasy.Call {
+				return userCall(fantasy.FileURLPart{URL: "https://example.com/image.png", MediaType: "image/png", ProviderOptions: options})
+			},
+			path: []any{"messages", 0, "content", 0, "cache_control"},
+		},
+		{
 			name: "PDF",
 			call: func(_ *testing.T, options fantasy.ProviderOptions, _ CacheTTL) fantasy.Call {
 				return userCall(fantasy.FilePart{Data: []byte("pdf"), MediaType: "application/pdf", ProviderOptions: options})
+			},
+			path: []any{"messages", 0, "content", 0, "cache_control"},
+		},
+		{
+			name: "PDF URL",
+			call: func(_ *testing.T, options fantasy.ProviderOptions, _ CacheTTL) fantasy.Call {
+				return userCall(fantasy.FileURLPart{URL: "https://example.com/document.pdf", MediaType: "application/pdf", ProviderOptions: options})
 			},
 			path: []any{"messages", 0, "content", 0, "cache_control"},
 		},

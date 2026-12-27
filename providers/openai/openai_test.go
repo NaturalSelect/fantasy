@@ -184,6 +184,16 @@ func TestToOpenAiPrompt_UserMessages(t *testing.T) {
 	})
 }
 
+func TestFileURLImagePart_WrongType(t *testing.T) {
+	t.Parallel()
+
+	image, warning := FileURLImagePart(struct{ fantasy.FileURLPart }{}, Name)
+	require.Nil(t, image)
+	require.NotNil(t, warning)
+	require.Equal(t, fantasy.CallWarningTypeOther, warning.Type)
+	require.Equal(t, "user message file URL part does not have the right type", warning.Message)
+}
+
 func TestToOpenAiPrompt_FileParts(t *testing.T) {
 	t.Parallel()
 
@@ -3790,6 +3800,80 @@ func TestDefaultToPrompt_DropsEmptyMessages(t *testing.T) {
 		require.Len(t, messages, 1)
 		require.Empty(t, warnings)
 	})
+}
+
+func TestResponsesToPrompt_FileURLs(t *testing.T) {
+	t.Parallel()
+
+	prompt := fantasy.Prompt{{
+		Role: fantasy.MessageRoleUser,
+		Content: []fantasy.MessagePart{
+			fantasy.FileURLPart{MediaType: "image/png", URL: "https://example.com/chart.png?size=large"},
+			fantasy.TextPart{Text: "compare with"},
+			&fantasy.FileURLPart{MediaType: "application/pdf", URL: "https://example.com/report.pdf", Filename: "report.pdf"},
+		},
+	}}
+	input, warnings := toResponsesPrompt(prompt, "system", false)
+	require.Empty(t, warnings)
+	require.Len(t, input, 1)
+	content, err := json.Marshal(input[0].OfMessage.Content)
+	require.NoError(t, err)
+	require.JSONEq(t, `[
+		{"type":"input_image","image_url":"https://example.com/chart.png?size=large"},
+		{"type":"input_text","text":"compare with"},
+		{"type":"input_file","file_url":"https://example.com/report.pdf"}
+	]`, string(content))
+}
+
+func TestResponsesToPrompt_Audio(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ mediaType, wantType string }{
+		{"audio/wav", "audio/wav"},
+		{"audio/mp3", "audio/mpeg"},
+		{"audio/mpeg", "audio/mpeg"},
+		{"audio/mp4", "audio/mp4"},
+		{"audio/webm", "audio/webm"},
+		{"audio/ogg", "audio/ogg"},
+	} {
+		t.Run(tc.mediaType, func(t *testing.T) {
+			t.Parallel()
+			prompt := fantasy.Prompt{{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
+				fantasy.FilePart{MediaType: tc.mediaType, Data: []byte{1, 2, 3}},
+			}}}
+			input, warnings := toResponsesPrompt(prompt, "system", false)
+			require.Empty(t, warnings)
+			require.Len(t, input, 1)
+			content, err := json.Marshal(input[0].OfMessage.Content)
+			require.NoError(t, err)
+			require.JSONEq(t, `[{"type":"input_audio","audio_url":"data:`+tc.wantType+`;base64,AQID"}]`, string(content))
+		})
+	}
+}
+
+func TestResponsesToPrompt_UnsupportedAttachments(t *testing.T) {
+	t.Parallel()
+
+	prompt := fantasy.Prompt{
+		{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
+			fantasy.FileURLPart{MediaType: "audio/wav", URL: "https://example.com/a.wav"},
+			fantasy.TextPart{Text: "keep this"},
+			fantasy.FilePart{MediaType: "audio/pcm", Data: []byte{1, 2}},
+		}},
+		{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
+			fantasy.FileURLPart{MediaType: "video/mp4", URL: "https://example.com/b.mp4"},
+		}},
+	}
+	input, warnings := toResponsesPrompt(prompt, "system", false)
+	require.Len(t, input, 1)
+	parts := input[0].OfMessage.Content.OfInputItemContentList
+	require.Len(t, parts, 1)
+	require.Equal(t, "keep this", parts[0].OfInputText.Text)
+	require.Len(t, warnings, 4)
+	require.Equal(t, "file URL media type audio/wav not supported", warnings[0].Message)
+	require.Equal(t, "file part media type audio/pcm not supported", warnings[1].Message)
+	require.Equal(t, "file URL media type video/mp4 not supported", warnings[2].Message)
+	require.Contains(t, warnings[3].Message, "dropping empty user message")
 }
 
 func TestResponsesToPrompt_DropsEmptyMessages(t *testing.T) {

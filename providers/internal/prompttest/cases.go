@@ -5,6 +5,8 @@ import (
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
+	"charm.land/fantasy/providers/openai"
+	"charm.land/fantasy/providers/openrouter"
 )
 
 // The corpus: one prompt per rule worth pinning, exercised against every
@@ -83,12 +85,56 @@ func Cases() []Case {
 			},
 		},
 		{
+			Name:  "user_image_url",
+			Model: "gpt-4o",
+			Prompt: fantasy.Prompt{
+				{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
+					fantasy.TextPart{Text: "what is this"},
+					&fantasy.FileURLPart{
+						URL:       "https://example.com/a.png?size=large",
+						MediaType: "image/png",
+						ProviderOptions: fantasy.ProviderOptions{
+							openai.Name:     &openai.ProviderFileOptions{ImageDetail: "high"},
+							openrouter.Name: &openai.ProviderFileOptions{ImageDetail: "low"},
+						},
+					},
+				}},
+			},
+		},
+		{
+			Name:  "user_image_url_cache_control",
+			Model: "anthropic/claude-sonnet-4",
+			Prompt: fantasy.Prompt{
+				{Role: fantasy.MessageRoleUser, ProviderOptions: cacheControl(), Content: []fantasy.MessagePart{
+					fantasy.FileURLPart{URL: "https://example.com/a.png", MediaType: "image/png", ProviderOptions: cacheControlTTL(anthropic.CacheTTL1h)},
+					fantasy.FileURLPart{URL: "https://example.com/b.jpg", MediaType: "image/jpeg"},
+				}},
+			},
+		},
+		{
+			Name:  "user_pdf_url",
+			Model: "gpt-4o",
+			Prompt: fantasy.Prompt{
+				{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
+					fantasy.TextPart{Text: "summarize this"},
+					fantasy.FileURLPart{URL: "https://example.com/doc.pdf", MediaType: "application/pdf"},
+				}},
+			},
+		},
+		{
 			Name:  "user_pdf",
 			Model: "gpt-4o",
 			Prompt: fantasy.Prompt{
 				{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
 					fantasy.FilePart{Filename: "doc.pdf", MediaType: "application/pdf", Data: []byte("%PDF-1.4")},
 				}},
+			},
+		},
+		{
+			Name:  "user_text_file",
+			Model: "gpt-4o",
+			Prompt: fantasy.Prompt{
+				fantasy.NewUserMessage("summarize this", fantasy.FilePart{Filename: "a.txt", MediaType: "text/plain", Data: []byte("first line\nsecond line")}),
 			},
 		},
 		{

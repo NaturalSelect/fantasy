@@ -8,6 +8,22 @@ import (
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
 )
 
+func TestDefaultToPrompt_FileURL(t *testing.T) {
+	t.Parallel()
+
+	prompt := fantasy.Prompt{{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
+		fantasy.FileURLPart{URL: "https://example.com/photo.jpg", MediaType: "image/jpeg"},
+		fantasy.TextPart{Text: "keep this"},
+	}}}
+	messages, warnings := DefaultToPrompt(prompt, Name, "test")
+	if len(warnings) != 1 || warnings[0].Type != fantasy.CallWarningTypeOther || warnings[0].Message != "file URLs are not supported, send the file bytes instead" {
+		t.Fatalf("expected a file URL warning, got %v", warnings)
+	}
+	if !reflect.DeepEqual(messages, []model.D{model.TextMessage(model.RoleUser, "keep this")}) {
+		t.Fatalf("expected only the text part, got %v", messages)
+	}
+}
+
 func TestPrepareDocumentSampling(t *testing.T) {
 	lm := languageModel{
 		provider:        Name,

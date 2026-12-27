@@ -610,10 +610,6 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 				messages = append(messages, userMsg)
 				continue
 			}
-			// text content and attachments
-			// for now we only support image content later we need to check
-			// TODO: add the supported media types to the language model so we
-			//  can use that to validate the data here.
 			var content []openaisdk.ChatCompletionContentPartUnionParam
 			for i, c := range msg.Content {
 				isLastPart := i == len(msg.Content)-1
@@ -642,6 +638,16 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 						})
 					}
 					content = append(content, part)
+				case fantasy.ContentTypeFileURL:
+					image, warning := openai.FileURLImagePart(c, Name)
+					if warning != nil {
+						warnings = append(warnings, *warning)
+						continue
+					}
+					if cacheControl != nil {
+						image.SetExtraFields(map[string]any{"cache_control": *cacheControl})
+					}
+					content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfImageURL: image})
 				case fantasy.ContentTypeFile:
 					filePart, ok := fantasy.AsContentType[fantasy.FilePart](c)
 					if !ok {

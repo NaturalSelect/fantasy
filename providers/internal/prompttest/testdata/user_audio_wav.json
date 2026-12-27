@@ -1,5 +1,5 @@
 {
-  "openai,openaicompat,openrouter,vercel": {
+  "openai,openaicompat,openrouter": {
     "messages": [
       {
         "content": [
@@ -9,6 +9,23 @@
               "format": "wav"
             },
             "type": "input_audio"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "warnings": []
+  },
+  "vercel": {
+    "messages": [
+      {
+        "content": [
+          {
+            "file": {
+              "file_data": "data:audio/wav;base64,AQID",
+              "filename": "a.wav"
+            },
+            "type": "file"
           }
         ],
         "role": "user"

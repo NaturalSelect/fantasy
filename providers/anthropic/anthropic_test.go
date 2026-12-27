@@ -51,6 +51,87 @@ func TestDecodeToolCallInputPreservesNumbers(t *testing.T) {
 	require.Contains(t, string(block.Input), "9007199254740993")
 }
 
+func TestAcceptsURLSources(t *testing.T) {
+	t.Parallel()
+
+	require.True(t, options{}.acceptsURLSources())
+	for name, configure := range map[string]Option{
+		"bedrock": WithBedrock(),
+		"vertex":  WithVertex("project", "us-east5"),
+	} {
+		var opts options
+		configure(&opts)
+		require.False(t, opts.acceptsURLSources(), name)
+	}
+}
+
+func TestToPrompt_FileURLs(t *testing.T) {
+	t.Parallel()
+
+	prompt := fantasy.Prompt{{
+		Role: fantasy.MessageRoleUser,
+		Content: []fantasy.MessagePart{
+			fantasy.FileURLPart{URL: "https://example.com/image.png", MediaType: "image/png"},
+			&fantasy.FileURLPart{URL: "https://example.com/report.pdf", MediaType: "application/pdf", Filename: "quarterly_report.v1.pdf"},
+		},
+	}}
+	_, messages, warnings := toPrompt(prompt, true, true)
+	require.Empty(t, warnings)
+	require.Len(t, messages, 1)
+	require.NotNil(t, messages[0].OfUser)
+	content, err := json.Marshal(messages[0].OfUser.Content)
+	require.NoError(t, err)
+	require.JSONEq(t, `[
+		{"type":"image","source":{"type":"url","url":"https://example.com/image.png"}},
+		{"type":"document","source":{"type":"url","url":"https://example.com/report.pdf"},"title":"quarterly report v1 pdf"}
+	]`, string(content))
+}
+
+func TestToPrompt_FileURLWarnings(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name              string
+		part              fantasy.MessagePart
+		acceptsURLSources bool
+		warning           string
+	}{
+		{
+			name:              "unsupported media type",
+			part:              fantasy.FileURLPart{URL: "https://example.com/notes.txt", MediaType: "text/plain"},
+			acceptsURLSources: true,
+			warning:           "file URL media type text/plain not supported",
+		},
+		{
+			name:              "unsupported backend",
+			part:              fantasy.FileURLPart{URL: "https://example.com/photo.jpg", MediaType: "image/jpeg"},
+			acceptsURLSources: false,
+			warning:           "file URLs are not supported by this backend, send the file bytes instead",
+		},
+		{
+			name:              "wrong part type",
+			part:              struct{ fantasy.FileURLPart }{},
+			acceptsURLSources: true,
+			warning:           "user message file URL part does not have the right type",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			prompt := fantasy.Prompt{{
+				Role:    fantasy.MessageRoleUser,
+				Content: []fantasy.MessagePart{fantasy.TextPart{Text: "hello"}, tt.part},
+			}}
+			_, messages, warnings := toPrompt(prompt, true, tt.acceptsURLSources)
+			require.Len(t, warnings, 1)
+			require.Equal(t, fantasy.CallWarningTypeOther, warnings[0].Type)
+			require.Contains(t, warnings[0].Message, tt.warning)
+			require.Len(t, messages, 1)
+			require.Len(t, messages[0].OfUser.Content, 1)
+			require.Equal(t, "hello", messages[0].OfUser.Content[0].OfText.Text)
+		})
+	}
+}
+
 func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 	t.Parallel()
 
@@ -79,7 +160,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1, "should only have user message, assistant message should be dropped")
@@ -114,7 +195,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, false)
+		systemBlocks, messages, warnings := toPrompt(prompt, false, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1, "should only have user message, assistant message should be dropped")
@@ -141,7 +222,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1, "should only have user message")
@@ -168,7 +249,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 2, "should have both user and assistant messages")
@@ -197,7 +278,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 2, "should have both user and assistant messages")
@@ -231,7 +312,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 2, "user + assistant — assistant must be preserved so tool_result can pair")
@@ -274,7 +355,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Empty(t, warnings, "empty input is a valid round-trip; no warning")
@@ -312,7 +393,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 2, "should have both user and assistant messages")
@@ -334,7 +415,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
@@ -357,7 +438,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
@@ -383,7 +464,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
@@ -410,7 +491,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
@@ -436,7 +517,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
@@ -464,7 +545,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
@@ -489,7 +570,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Empty(t, messages)
@@ -517,7 +598,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
@@ -539,7 +620,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
@@ -564,7 +645,7 @@ func TestToPrompt_DropsEmptyMessages(t *testing.T) {
 			},
 		}
 
-		systemBlocks, messages, warnings := toPrompt(prompt, true)
+		systemBlocks, messages, warnings := toPrompt(prompt, true, true)
 
 		require.Empty(t, systemBlocks)
 		require.Len(t, messages, 1)
@@ -1366,7 +1447,7 @@ func TestToPrompt_WebSearchProviderExecutedErrorRoundTrip(t *testing.T) {
 		},
 	}
 
-	_, messages, warnings := toPrompt(prompt, true)
+	_, messages, warnings := toPrompt(prompt, true, true)
 	require.Empty(t, warnings)
 	require.Len(t, messages, 2)
 
@@ -1440,7 +1521,7 @@ func TestToPrompt_WebSearchProviderExecutedToolResults(t *testing.T) {
 		},
 	}
 
-	_, messages, warnings := toPrompt(prompt, true)
+	_, messages, warnings := toPrompt(prompt, true, true)
 
 	// No warnings expected; the provider-executed result is in the
 	// assistant message so there is no empty tool message to drop.

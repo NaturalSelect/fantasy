@@ -388,10 +388,6 @@ func DefaultToPrompt(prompt fantasy.Prompt, _, _ string) ([]openai.ChatCompletio
 				messages = append(messages, openai.UserMessage(textPart.Text))
 				continue
 			}
-			// text content and attachments
-			// for now we only support image content later we need to check
-			// TODO: add the supported media types to the language model so we
-			//  can use that to validate the data here.
 			var content []openai.ChatCompletionContentPartUnionParam
 			for _, c := range msg.Content {
 				switch c.GetType() {
@@ -409,6 +405,13 @@ func DefaultToPrompt(prompt fantasy.Prompt, _, _ string) ([]openai.ChatCompletio
 							Text: textPart.Text,
 						},
 					})
+				case fantasy.ContentTypeFileURL:
+					image, warning := FileURLImagePart(c, Name)
+					if warning != nil {
+						warnings = append(warnings, *warning)
+						continue
+					}
+					content = append(content, openai.ChatCompletionContentPartUnionParam{OfImageURL: image})
 				case fantasy.ContentTypeFile:
 					filePart, ok := fantasy.AsContentType[fantasy.FilePart](c)
 					if !ok {
@@ -421,11 +424,7 @@ func DefaultToPrompt(prompt fantasy.Prompt, _, _ string) ([]openai.ChatCompletio
 
 					switch {
 					case strings.HasPrefix(filePart.MediaType, "text/"):
-						base64Encoded := base64.StdEncoding.EncodeToString(filePart.Data)
-						documentBlock := openai.ChatCompletionContentPartFileFileParam{
-							FileData: param.NewOpt(base64Encoded),
-						}
-						content = append(content, openai.FileContentPart(documentBlock))
+						content = append(content, openai.TextContentPart(string(filePart.Data)))
 
 					case strings.HasPrefix(filePart.MediaType, "image/"):
 						// Handle image files
@@ -584,6 +583,30 @@ func DefaultToPrompt(prompt fantasy.Prompt, _, _ string) ([]openai.ChatCompletio
 		}
 	}
 	return media.Close(messages), warnings
+}
+
+// NOTE: FileURLImagePart handles the only URL attachment supported by Chat Completions.
+func FileURLImagePart(part fantasy.MessagePart, optionsKey string) (*openai.ChatCompletionContentPartImageParam, *fantasy.CallWarning) {
+	file, ok := fantasy.AsMessagePart[fantasy.FileURLPart](part)
+	if !ok {
+		return nil, &fantasy.CallWarning{
+			Type:    fantasy.CallWarningTypeOther,
+			Message: "user message file URL part does not have the right type",
+		}
+	}
+	if !strings.HasPrefix(file.MediaType, "image/") {
+		return nil, &fantasy.CallWarning{
+			Type:    fantasy.CallWarningTypeOther,
+			Message: fmt.Sprintf("file URL media type %s not supported", file.MediaType),
+		}
+	}
+	image := &openai.ChatCompletionContentPartImageParam{
+		ImageURL: openai.ChatCompletionContentPartImageImageURLParam{URL: file.URL},
+	}
+	if opts, ok := file.ProviderOptions[optionsKey].(*ProviderFileOptions); ok {
+		image.ImageURL.Detail = opts.ImageDetail
+	}
+	return image, nil
 }
 
 // HasVisibleUserContent reports whether a user message carries anything the

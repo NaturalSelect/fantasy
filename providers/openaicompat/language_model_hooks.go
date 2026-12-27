@@ -274,6 +274,13 @@ func ToPromptFunc(prompt fantasy.Prompt, _, _ string) ([]openaisdk.ChatCompletio
 					content = append(content, openaisdk.ChatCompletionContentPartUnionParam{
 						OfText: textBlock,
 					})
+				case fantasy.ContentTypeFileURL:
+					image, warning := openai.FileURLImagePart(c, openai.Name)
+					if warning != nil {
+						warnings = append(warnings, *warning)
+						continue
+					}
+					content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfImageURL: image})
 				case fantasy.ContentTypeFile:
 					filePart, ok := fantasy.AsContentType[fantasy.FilePart](c)
 					if !ok {
@@ -286,11 +293,7 @@ func ToPromptFunc(prompt fantasy.Prompt, _, _ string) ([]openaisdk.ChatCompletio
 
 					switch {
 					case strings.HasPrefix(filePart.MediaType, "text/"):
-						base64Encoded := base64.StdEncoding.EncodeToString(filePart.Data)
-						documentBlock := openaisdk.ChatCompletionContentPartFileFileParam{
-							FileData: param.NewOpt(base64Encoded),
-						}
-						content = append(content, openaisdk.FileContentPart(documentBlock))
+						content = append(content, openaisdk.TextContentPart(string(filePart.Data)))
 
 					case strings.HasPrefix(filePart.MediaType, "image/"):
 						// Handle image files

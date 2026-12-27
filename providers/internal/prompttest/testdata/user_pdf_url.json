@@ -1,0 +1,18 @@
+{
+  "openai,openaicompat,openrouter,vercel": {
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "summarize this",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "warnings": [
+      "other: file URL media type application/pdf not supported"
+    ]
+  }
+}

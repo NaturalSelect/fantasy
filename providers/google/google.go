@@ -505,12 +505,17 @@ func toGooglePrompt(prompt fantasy.Prompt, isVertexAI bool) (*genai.Content, []*
 					if !ok {
 						continue
 					}
-					parts = append(parts, &genai.Part{
-						InlineData: &genai.Blob{
-							Data:     file.Data,
-							MIMEType: file.MediaType,
-						},
-					})
+					parts = append(parts, genai.NewPartFromBytes(file.Data, file.MediaType))
+				case fantasy.ContentTypeFileURL:
+					file, ok := fantasy.AsMessagePart[fantasy.FileURLPart](part)
+					if !ok {
+						warnings = append(warnings, fantasy.CallWarning{
+							Type:    fantasy.CallWarningTypeOther,
+							Message: "user message file URL part does not have the right type",
+						})
+						continue
+					}
+					parts = append(parts, genai.NewPartFromURI(file.URL, file.MediaType))
 				}
 			}
 			if len(parts) > 0 {

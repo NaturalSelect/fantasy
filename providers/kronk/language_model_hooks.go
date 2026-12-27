@@ -184,6 +184,12 @@ func DefaultToPrompt(prompt fantasy.Prompt, _ string, _ string) ([]model.D, []fa
 						"text": textPart.Text,
 					})
 
+				case fantasy.ContentTypeFileURL:
+					warnings = append(warnings, fantasy.CallWarning{
+						Type:    fantasy.CallWarningTypeOther,
+						Message: "file URLs are not supported, send the file bytes instead",
+					})
+
 				case fantasy.ContentTypeFile:
 					filePart, ok := fantasy.AsMessagePart[fantasy.FilePart](c)
 					if !ok {

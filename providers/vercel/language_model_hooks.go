@@ -1,6 +1,8 @@
 package vercel
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -585,6 +587,33 @@ func languageModelStreamUsage(chunk openaisdk.ChatCompletionChunk, _ map[string]
 	}
 }
 
+// NOTE: Vercel takes audio as a file, not as Chat Completions input_audio.
+func userFile(file fantasy.FilePart, index int) *openaisdk.ChatCompletionContentPartFileParam {
+	mediaType := file.MediaType
+	var ext string
+	switch mediaType {
+	case "audio/wav":
+		ext = "wav"
+	case "audio/mpeg", "audio/mp3":
+		mediaType, ext = "audio/mpeg", "mp3"
+	case "application/pdf":
+		if bytes.HasPrefix(file.Data, []byte("file-")) {
+			return &openaisdk.ChatCompletionContentPartFileParam{
+				File: openaisdk.ChatCompletionContentPartFileFileParam{FileID: param.NewOpt(string(file.Data))},
+			}
+		}
+		ext = "pdf"
+	default:
+		return nil
+	}
+	return &openaisdk.ChatCompletionContentPartFileParam{
+		File: openaisdk.ChatCompletionContentPartFileFileParam{
+			Filename: param.NewOpt(cmp.Or(file.Filename, fmt.Sprintf("part-%d.%s", index, ext))),
+			FileData: param.NewOpt("data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(file.Data)),
+		},
+	}
+}
+
 func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.ChatCompletionMessageParamUnion, []fantasy.CallWarning) {
 	var messages []openaisdk.ChatCompletionMessageParamUnion
 	var warnings []fantasy.CallWarning
@@ -681,6 +710,16 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 						})
 					}
 					content = append(content, part)
+				case fantasy.ContentTypeFileURL:
+					image, warning := openaipkg.FileURLImagePart(c, openaipkg.Name)
+					if warning != nil {
+						warnings = append(warnings, *warning)
+						continue
+					}
+					if cacheControl != nil {
+						image.SetExtraFields(map[string]any{"cache_control": *cacheControl})
+					}
+					content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfImageURL: image})
 				case fantasy.ContentTypeFile:
 					filePart, ok := fantasy.AsContentType[fantasy.FilePart](c)
 					if !ok {
@@ -690,8 +729,7 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 						})
 						continue
 					}
-					switch {
-					case strings.HasPrefix(filePart.MediaType, "image/"):
+					if strings.HasPrefix(filePart.MediaType, "image/") {
 						base64Encoded := base64.StdEncoding.EncodeToString(filePart.Data)
 						data := "data:" + filePart.MediaType + ";base64," + base64Encoded
 						imageURL := openaisdk.ChatCompletionContentPartImageImageURLParam{URL: data}
@@ -707,78 +745,21 @@ func languageModelToPrompt(prompt fantasy.Prompt, _, model string) ([]openaisdk.
 							})
 						}
 						content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfImageURL: &imageBlock})
+						continue
+					}
 
-					case filePart.MediaType == "audio/wav":
-						base64Encoded := base64.StdEncoding.EncodeToString(filePart.Data)
-						audioBlock := openaisdk.ChatCompletionContentPartInputAudioParam{
-							InputAudio: openaisdk.ChatCompletionContentPartInputAudioInputAudioParam{
-								Data:   base64Encoded,
-								Format: "wav",
-							},
-						}
-						if cacheControl != nil {
-							audioBlock.SetExtraFields(map[string]any{
-								"cache_control": *cacheControl,
-							})
-						}
-						content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfInputAudio: &audioBlock})
-
-					case filePart.MediaType == "audio/mpeg" || filePart.MediaType == "audio/mp3":
-						base64Encoded := base64.StdEncoding.EncodeToString(filePart.Data)
-						audioBlock := openaisdk.ChatCompletionContentPartInputAudioParam{
-							InputAudio: openaisdk.ChatCompletionContentPartInputAudioInputAudioParam{
-								Data:   base64Encoded,
-								Format: "mp3",
-							},
-						}
-						if cacheControl != nil {
-							audioBlock.SetExtraFields(map[string]any{
-								"cache_control": *cacheControl,
-							})
-						}
-						content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfInputAudio: &audioBlock})
-
-					case filePart.MediaType == "application/pdf":
-						dataStr := string(filePart.Data)
-						if strings.HasPrefix(dataStr, "file-") {
-							fileBlock := openaisdk.ChatCompletionContentPartFileParam{
-								File: openaisdk.ChatCompletionContentPartFileFileParam{
-									FileID: param.NewOpt(dataStr),
-								},
-							}
-							if cacheControl != nil {
-								fileBlock.SetExtraFields(map[string]any{
-									"cache_control": *cacheControl,
-								})
-							}
-							content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfFile: &fileBlock})
-						} else {
-							base64Encoded := base64.StdEncoding.EncodeToString(filePart.Data)
-							data := "data:application/pdf;base64," + base64Encoded
-							filename := filePart.Filename
-							if filename == "" {
-								filename = fmt.Sprintf("part-%d.pdf", len(content))
-							}
-							fileBlock := openaisdk.ChatCompletionContentPartFileParam{
-								File: openaisdk.ChatCompletionContentPartFileFileParam{
-									Filename: param.NewOpt(filename),
-									FileData: param.NewOpt(data),
-								},
-							}
-							if cacheControl != nil {
-								fileBlock.SetExtraFields(map[string]any{
-									"cache_control": *cacheControl,
-								})
-							}
-							content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfFile: &fileBlock})
-						}
-
-					default:
+					file := userFile(filePart, len(content))
+					if file == nil {
 						warnings = append(warnings, fantasy.CallWarning{
 							Type:    fantasy.CallWarningTypeOther,
 							Message: fmt.Sprintf("file part media type %s not supported", filePart.MediaType),
 						})
+						continue
 					}
+					if cacheControl != nil {
+						file.SetExtraFields(map[string]any{"cache_control": *cacheControl})
+					}
+					content = append(content, openaisdk.ChatCompletionContentPartUnionParam{OfFile: file})
 				}
 			}
 			if !openaipkg.HasVisibleUserContent(content) {

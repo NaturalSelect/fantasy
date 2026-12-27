@@ -181,6 +181,12 @@ func (o options) acceptsSamplingParams() bool {
 	return pinned
 }
 
+// NOTE: Bedrock and Claude on Vertex accept only base64 sources for images and PDFs.
+func (o options) acceptsURLSources() bool {
+	_, pinned := o.pinnedAPIVersion()
+	return !pinned
+}
+
 type provider struct {
 	options options
 	// NOTE: Nil unless the provider continues conversations held on the server.
@@ -436,7 +442,7 @@ func (a languageModel) prepareRequest(call fantasy.Call) (request messagesReques
 	if providerOptions.SendReasoning != nil {
 		sendReasoning = *providerOptions.SendReasoning
 	}
-	systemBlocks, messages, warnings := toPrompt(call.Prompt, sendReasoning)
+	systemBlocks, messages, warnings := toPrompt(call.Prompt, sendReasoning, a.options.acceptsURLSources())
 
 	if call.FrequencyPenalty != nil {
 		warnings = append(warnings, fantasy.CallWarning{
@@ -933,7 +939,7 @@ func (a languageModel) toTools(tools []fantasy.Tool, toolChoice *fantasy.ToolCho
 	return rawTools, anthropicToolChoice, warnings, betaFlags
 }
 
-func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.BetaTextBlockParam, []anthropic.BetaMessageParam, []fantasy.CallWarning) {
+func toPrompt(prompt fantasy.Prompt, sendReasoningData, acceptsURLSources bool) ([]anthropic.BetaTextBlockParam, []anthropic.BetaMessageParam, []fantasy.CallWarning) {
 	var systemBlocks []anthropic.BetaTextBlockParam
 	var messages []anthropic.BetaMessageParam
 	var warnings []fantasy.CallWarning
@@ -980,21 +986,15 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.BetaTe
 						if cacheControl == nil && isLastPart {
 							cacheControl = GetCacheControl(msg.ProviderOptions)
 						}
+						var contentBlock anthropic.BetaContentBlockParamUnion
+						var filename string
 						switch part.GetType() {
 						case fantasy.ContentTypeText:
 							text, ok := fantasy.AsMessagePart[fantasy.TextPart](part)
 							if !ok {
 								continue
 							}
-							textBlock := &anthropic.BetaTextBlockParam{
-								Text: text.Text,
-							}
-							if cacheControl != nil {
-								textBlock.CacheControl = cacheControl.betaCacheControl()
-							}
-							anthropicContent = append(anthropicContent, anthropic.BetaContentBlockParamUnion{
-								OfText: textBlock,
-							})
+							contentBlock = anthropic.NewBetaTextBlock(text.Text)
 						case fantasy.ContentTypeSource:
 							// Source content from web search results is not a
 							// recognized Anthropic content block type; skip it.
@@ -1004,40 +1004,62 @@ func toPrompt(prompt fantasy.Prompt, sendReasoningData bool) ([]anthropic.BetaTe
 							if !ok {
 								continue
 							}
+							filename = file.Filename
 							switch {
 							case strings.HasPrefix(file.MediaType, "image/"):
-								base64Encoded := base64.StdEncoding.EncodeToString(file.Data)
-								imageBlock := newBase64ImageBlock(file.MediaType, base64Encoded)
-								if cacheControl != nil {
-									imageBlock.OfImage.CacheControl = cacheControl.betaCacheControl()
-								}
-								anthropicContent = append(anthropicContent, imageBlock)
+								contentBlock = newBase64ImageBlock(file.MediaType, base64.StdEncoding.EncodeToString(file.Data))
 							case file.MediaType == "application/pdf":
-								base64Encoded := base64.StdEncoding.EncodeToString(file.Data)
-								docBlock := anthropic.NewBetaDocumentBlock(anthropic.BetaBase64PDFSourceParam{
-									Data: base64Encoded,
+								contentBlock = anthropic.NewBetaDocumentBlock(anthropic.BetaBase64PDFSourceParam{
+									Data: base64.StdEncoding.EncodeToString(file.Data),
 								})
-								docBlock.OfDocument.Title = anthropic.String(sanitizeAnthropicDocumentTitle(file.Filename))
-								if cacheControl != nil {
-									docBlock.OfDocument.CacheControl = cacheControl.betaCacheControl()
-								}
-								anthropicContent = append(anthropicContent, docBlock)
 							case strings.HasPrefix(file.MediaType, "text/"):
-								documentBlock := anthropic.NewBetaDocumentBlock(anthropic.BetaPlainTextSourceParam{
-									Data: string(file.Data),
-								})
-								documentBlock.OfDocument.Title = anthropic.String(sanitizeAnthropicDocumentTitle(file.Filename))
-								if cacheControl != nil {
-									documentBlock.OfDocument.CacheControl = cacheControl.betaCacheControl()
-								}
-								anthropicContent = append(anthropicContent, documentBlock)
+								contentBlock = anthropic.NewBetaDocumentBlock(anthropic.BetaPlainTextSourceParam{Data: string(file.Data)})
 							default:
 								warnings = append(warnings, fantasy.CallWarning{
 									Type:    fantasy.CallWarningTypeOther,
 									Message: fmt.Sprintf("file part media type %s not supported", file.MediaType),
 								})
+								continue
 							}
+						case fantasy.ContentTypeFileURL:
+							file, ok := fantasy.AsMessagePart[fantasy.FileURLPart](part)
+							if !ok {
+								warnings = append(warnings, fantasy.CallWarning{
+									Type:    fantasy.CallWarningTypeOther,
+									Message: "user message file URL part does not have the right type",
+								})
+								continue
+							}
+							if !acceptsURLSources {
+								warnings = append(warnings, fantasy.CallWarning{
+									Type:    fantasy.CallWarningTypeOther,
+									Message: "file URLs are not supported by this backend, send the file bytes instead",
+								})
+								continue
+							}
+							filename = file.Filename
+							switch {
+							case strings.HasPrefix(file.MediaType, "image/"):
+								contentBlock = anthropic.NewBetaImageBlock(anthropic.BetaURLImageSourceParam{URL: file.URL})
+							case file.MediaType == "application/pdf":
+								contentBlock = anthropic.NewBetaDocumentBlock(anthropic.BetaURLPDFSourceParam{URL: file.URL})
+							default:
+								warnings = append(warnings, fantasy.CallWarning{
+									Type:    fantasy.CallWarningTypeOther,
+									Message: fmt.Sprintf("file URL media type %s not supported", file.MediaType),
+								})
+								continue
+							}
+						default:
+							continue
 						}
+						if contentBlock.OfDocument != nil {
+							contentBlock.OfDocument.Title = anthropic.String(sanitizeAnthropicDocumentTitle(filename))
+						}
+						if cacheControl != nil {
+							*contentBlock.GetCacheControl() = cacheControl.betaCacheControl()
+						}
+						anthropicContent = append(anthropicContent, contentBlock)
 					}
 				} else if msg.Role == fantasy.MessageRoleTool {
 					for i, part := range msg.Content {

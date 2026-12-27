@@ -433,6 +433,25 @@ func (replay responsesReplay) convertPrompt(prompt fantasy.Prompt, systemMessage
 						},
 					})
 
+				case fantasy.ContentTypeFileURL:
+					if file, ok := fantasy.AsMessagePart[fantasy.FileURLPart](c); ok && file.MediaType == "application/pdf" {
+						contentParts = append(contentParts, responses.ResponseInputContentUnionParam{
+							OfInputFile: &responses.ResponseInputFileParam{FileURL: param.NewOpt(file.URL)},
+						})
+						continue
+					}
+					image, warning := FileURLImagePart(c, Name)
+					if warning != nil {
+						warnings = append(warnings, *warning)
+						continue
+					}
+					contentParts = append(contentParts, responses.ResponseInputContentUnionParam{
+						OfInputImage: &responses.ResponseInputImageParam{
+							ImageURL: param.NewOpt(image.ImageURL.URL),
+							Detail:   responses.ResponseInputImageDetail(image.ImageURL.Detail),
+						},
+					})
+
 				case fantasy.ContentTypeFile:
 					filePart, ok := fantasy.AsContentType[fantasy.FilePart](c)
 					if !ok {
@@ -452,7 +471,10 @@ func (replay responsesReplay) convertPrompt(prompt fantasy.Prompt, systemMessage
 								ImageURL: param.NewOpt(imageURL),
 							},
 						})
-					} else if filePart.MediaType == "application/pdf" {
+						continue
+					}
+					switch filePart.MediaType {
+					case "application/pdf":
 						base64Encoded := base64.StdEncoding.EncodeToString(filePart.Data)
 						fileData := fmt.Sprintf("data:application/pdf;base64,%s", base64Encoded)
 						filename := filePart.Filename
@@ -466,7 +488,18 @@ func (replay responsesReplay) convertPrompt(prompt fantasy.Prompt, systemMessage
 								FileData: param.NewOpt(fileData),
 							},
 						})
-					} else {
+					case "audio/wav", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/webm", "audio/ogg":
+						mediaType := filePart.MediaType
+						if mediaType == "audio/mp3" {
+							mediaType = "audio/mpeg"
+						}
+						// NOTE: The SDK's input union lacks the Responses audio_url form.
+						audio := param.Override[responses.ResponseInputContentUnionParam](map[string]string{
+							"type":      "input_audio",
+							"audio_url": "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(filePart.Data),
+						})
+						contentParts = append(contentParts, audio)
+					default:
 						warnings = append(warnings, fantasy.CallWarning{
 							Type:    fantasy.CallWarningTypeOther,
 							Message: fmt.Sprintf("file part media type %s not supported", filePart.MediaType),

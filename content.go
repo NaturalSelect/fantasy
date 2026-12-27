@@ -239,7 +239,8 @@ func (f FilePart) Options() ProviderOptions {
 // FileURLPart references a file by URL instead of carrying its bytes, such as a
 // Gemini Files API URI, a gs:// object or an https URL. Each provider decides
 // which URLs it accepts.
-// NOTE: Language models do not read this part yet and skip it.
+// NOTE: Language models use MediaType to select the attachment type. They
+// forward supported URLs to the provider and skip unsupported parts with a warning.
 type FileURLPart struct {
 	URL             string          `json:"url"`
 	MediaType       string          `json:"media_type"`
